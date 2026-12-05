@@ -130,6 +130,7 @@ syft_scan_image() {
     docker run --rm --memory="$CONTAINER_MEMORY" \
       -v /var/run/docker.sock:/var/run/docker.sock \
       -v "$TMP_DIR:/out" \
+      -v "$TOOL_TMP_DIR:/scratch-tmp" -e TMPDIR=/scratch-tmp \
       "$SYFT_IMAGE" "docker:$image_ref" -o "spdx-json=/out/$out_rel" \
       >/dev/null 2>"$SCRATCH_DIR/syft.err"
   else
@@ -144,6 +145,7 @@ syft_scan_dir() {
     docker run --rm --memory="$CONTAINER_MEMORY" \
       -v "$host_dir:/mnt/scan:ro" \
       -v "$TMP_DIR:/out" \
+      -v "$TOOL_TMP_DIR:/scratch-tmp" -e TMPDIR=/scratch-tmp \
       "$SYFT_IMAGE" "dir:/mnt/scan" --source-name "$source_name" --source-version "$source_version" \
       -o "spdx-json=/out/$out_rel" >/dev/null 2>"$SCRATCH_DIR/syft.err"
   else
@@ -159,6 +161,7 @@ run_grype() {
       -e GRYPE_DB_CACHE_DIR=/cache \
       -v "$GRYPE_CACHE_DIR:/cache" \
       -v "$TMP_DIR:/out" \
+      -v "$TOOL_TMP_DIR:/scratch-tmp" -e TMPDIR=/scratch-tmp \
       "$GRYPE_IMAGE" "sbom:/out/$sbom_rel" --add-cpes-if-none -o json --file "/out/$out_rel" \
       >/dev/null 2>"$SCRATCH_DIR/grype.err"
   else
@@ -218,11 +221,21 @@ main() {
   START_EPOCH=$(date -u +%s)
   GENERATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-  ERRORS_FILE="$(mktemp)"
-  SCRATCH_DIR="$(mktemp -d)"
-  trap 'rm -rf "$ERRORS_FILE" "$SCRATCH_DIR"' EXIT
-
   mkdir -p "$OUTPUT_DIR" "$GRYPE_CACHE_DIR"
+  WORK_DIR="$(mktemp -d "$OUTPUT_DIR/.work-XXXXXX")"
+  ERRORS_FILE="$WORK_DIR/errors"
+  : >"$ERRORS_FILE"
+  SCRATCH_DIR="$WORK_DIR/scratch"
+  TOOL_TMP_DIR="$WORK_DIR/tool-tmp"
+  mkdir -p "$SCRATCH_DIR" "$TOOL_TMP_DIR"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  # syft/grype (nativ wie im Docker-Modus) sollen niemals das geerbte/System-
+  # TMPDIR (typischerweise /tmp-tmpfs) fuer eigene Temp-Dateien nutzen --
+  # siehe Vorfall 05.12.2026 (volles Host-/tmp liess Autoheal eine halbe
+  # Container-Flotte neu starten). Alles Temporaere liegt plattenbasiert
+  # unter OUTPUT_DIR.
+  export TMPDIR="$TOOL_TMP_DIR"
+
   TMP_DIR="$(mktemp -d "$OUTPUT_DIR/.tmp-XXXXXX")"
   mkdir -p "$TMP_DIR/sbom" "$TMP_DIR/grype"
 

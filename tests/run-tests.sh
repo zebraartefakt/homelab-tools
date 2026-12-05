@@ -360,6 +360,48 @@ test_rotation() {
 }
 run_test "main(): zweiter Lauf rotiert altes latest/ nach previous/" test_rotation
 
+test_tmpdir_unwritable() {
+  local out_dir jq_bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-tmpdir-$$"
+  local bogus_tmpdir="$TESTS_DIR/.tmp-unwritable-$$"
+  jq_bin_dir="$(dirname "$(command -v jq)")"
+  rm -rf "$out_dir" "$bogus_tmpdir"
+  mkdir -p "$bogus_tmpdir"
+  chmod 000 "$bogus_tmpdir"
+
+  TMPDIR="$bogus_tmpdir" \
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  HOST_NAME="test-host" \
+  PATH="$FIXTURES/fake-bin-ok:$jq_bin_dir:$PATH" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+  rc=$?
+
+  # Das geerbte TMPDIR bleibt unberuehrt (Skript muss sein eigenes, auf
+  # OUTPUT_DIR basierendes TMPDIR exportieren statt das hier absichtlich
+  # nicht beschreibbare zu benutzen) -- chmod wieder lesbar machen, um das
+  # nachpruefen und aufraeumen zu koennen.
+  chmod 755 "$bogus_tmpdir"
+  local bogus_empty=1
+  [ -z "$(ls -A "$bogus_tmpdir" 2>/dev/null)" ] || bogus_empty=0
+  rm -rf "$bogus_tmpdir"
+
+  local ok_val=""
+  if [ -d "$out_dir/latest" ]; then
+    ok_val="$(jq -r '.ok' "$out_dir/latest/status.json" 2>/dev/null)"
+  fi
+  rm -rf "$out_dir" "$out_dir.log"
+
+  [ "$rc" -eq 0 ] || { not_ok "Skript sollte trotz nicht beschreibbarem geerbtem TMPDIR mit 0 enden, bekommen $rc"; return; }
+  [ "$ok_val" = "true" ] || { not_ok "status.ok sollte trotzdem 'true' sein, bekommen '$ok_val'"; return; }
+  [ "$bogus_empty" -eq 1 ] || { not_ok "im nicht beschreibbaren geerbten TMPDIR wurde trotzdem etwas angelegt"; return; }
+  ok
+}
+run_test "main(): nicht beschreibbares geerbtes TMPDIR -> Skript ignoriert es (eigenes TMPDIR unter OUTPUT_DIR) und funktioniert" test_tmpdir_unwritable
+
 # =============================================================================
 echo "== Integration: main() Fehlerpfad (hart benoetigtes Werkzeug fehlt) =="
 
