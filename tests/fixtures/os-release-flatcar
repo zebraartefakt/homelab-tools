@@ -1,0 +1,6 @@
+NAME="Flatcar Container Linux by Kinvolk"
+ID=flatcar
+VERSION=4230.2.0
+VERSION_ID=4230.2.0
+BUILD_ID=2026-11-20-1234
+PRETTY_NAME="Flatcar Container Linux by Kinvolk 4230.2.0"

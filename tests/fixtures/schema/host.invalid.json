@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "host": "example-host",
+  "generated_at": "2026-12-05T07:30:00Z",
+  "kernel": "6.12.38",
+  "uptime_s": 123456
+}

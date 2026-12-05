@@ -1,0 +1,6 @@
+NAME=NixOS
+ID=nixos
+VERSION="26.05 (Chicago)"
+VERSION_ID="26.05"
+BUILD_ID="26.05.20261201.abcdef0"
+PRETTY_NAME="NixOS 26.05 (Chicago)"

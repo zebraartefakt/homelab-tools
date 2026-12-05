@@ -1,0 +1,11 @@
+[
+  {
+    "id": "CVE-2024-0001",
+    "severity": "Critical",
+    "cvss": 9.8,
+    "package": "openssl",
+    "installed_version": "1.2.3",
+    "fixed_versions": ["1.2.4"],
+    "source": "image:traefik:v3.0"
+  }
+]

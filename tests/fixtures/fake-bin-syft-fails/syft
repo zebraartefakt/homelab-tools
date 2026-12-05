@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "stub-syft: simulated scan failure" >&2
+exit 1

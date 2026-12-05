@@ -1,0 +1,24 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "anchore/syft+anchore/grype-Image-Pins in flatcar/host-inventory.service (Shell-ExecStart, kein nativer Docker-Compose-/Dockerfile-Manager erfasst das).",
+      "managerFilePatterns": ["flatcar/host-inventory\\.service"],
+      "matchStrings": [
+        "SYFT_IMAGE=(?<depName>[^@]+)@(?<currentDigest>sha256:[a-f0-9]+)",
+        "GRYPE_IMAGE=(?<depName>[^@]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["anchore/syft", "anchore/grype"],
+      "pinDigests": true
+    }
+  ]
+}

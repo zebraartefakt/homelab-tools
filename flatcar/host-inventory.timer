@@ -1,0 +1,12 @@
+# Vorlage fuer media (Flatcar) -- Timer zu host-inventory.service, siehe
+# dort fuer Einbindungshinweise.
+[Unit]
+Description=Run host-inventory.service twice daily (07:30/19:30 Europe/Berlin)
+
+[Timer]
+OnCalendar=*-*-* 07,19:30:00 Europe/Berlin
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

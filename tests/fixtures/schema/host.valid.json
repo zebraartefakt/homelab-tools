@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "host": "example-host",
+  "generated_at": "2026-12-05T07:30:00Z",
+  "os": {
+    "name": "NixOS",
+    "version": "26.05",
+    "build_id": "26.05.20261201.abcdef0",
+    "extra": {}
+  },
+  "kernel": "6.12.38",
+  "uptime_s": 123456,
+  "config_rev": "deadbeef",
+  "units": {
+    "running": ["docker.service"],
+    "failed": [],
+    "timers": [{"unit": "host-inventory.timer", "next": "2026-12-05T19:30:00Z", "last": "2026-12-05T07:30:00Z"}]
+  },
+  "listening": [{"proto": "tcp", "addr": "0.0.0.0", "port": 443, "process": "traefik"}],
+  "containers": [{"name": "traefik", "image": "traefik:v3.0", "created": "2026-12-01T00:00:00Z", "status": "Up 4 days", "ports": ["0.0.0.0:443->443/tcp"]}],
+  "images": [{"ref": "traefik:v3.0", "digest": "traefik@sha256:abc123", "sbom": "sbom/traefik_v3.0.spdx.json"}]
+}

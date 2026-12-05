@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Simuliert "kein Docker erreichbar" fuer isolierte Tests -- siehe
+# tests/run-tests.sh Kommentar oben "docker"-Stub.
+case "${1:-}" in
+  info) exit 1 ;;
+  *) echo "stub-docker: nicht verfuegbar in Tests" >&2; exit 1 ;;
+esac

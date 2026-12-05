@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Simuliert einen erreichbaren Docker-Daemon ohne laufende Container --
+# fuer den main()-Erfolgspfad-Test (nur Host-SBOM wird dadurch exercised,
+# der Container-/Image-Scan-Zweig bleibt dabei absichtlich ungetestet, siehe
+# tests/run-tests.sh Kommentar zum "docker"-Stub).
+case "${1:-}" in
+  info) exit 0 ;;
+  ps) exit 0 ;;
+  *) exit 0 ;;
+esac

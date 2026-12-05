@@ -1,0 +1,33 @@
+# Vorlage fuer media (Flatcar) -- Service fuer das hostneutrale
+# inventory/host-inventory.sh-Skript, TOOL_MODE=docker (Flatcar hat kein
+# Nix/keine native syft/grype-Paketierung, siehe README.md "Host-SBOM").
+#
+# EINBINDUNG: dieses Repo wird in mediaserver-stacks als Submodul/Vendor-
+# Checkout erwartet (z.B. unter vendor/homelab-tools/, siehe README.md
+# "Nutzung auf Flatcar") -- SCRIPT_PATH unten entsprechend anpassen, bevor
+# diese Unit nach /etc/systemd/system/ installiert wird. Diese Datei ist
+# eine VORLAGE, keine live auf media installierte Unit -- siehe
+# mediaserver-stacks (Folge-Job) fuer die tatsaechliche Einbindung in
+# bootstrap/media-flatcar.bu.
+[Unit]
+Description=Maschinenlesbares Host-Inventar (SBOM + grype Vuln-Scan) fuer media
+Documentation=https://github.com/zebraartefakt/homelab-tools
+ConditionPathExists=/opt/docker/vendor/homelab-tools/inventory/host-inventory.sh
+After=docker-compose-stacks.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2h
+Nice=19
+IOSchedulingClass=idle
+Environment=OUTPUT_DIR=/var/lib/host-inventory
+Environment=GRYPE_CACHE_DIR=/var/cache/grype
+Environment=TOOL_MODE=docker
+# Image-Pins per Digest (renovate.json im Repo haelt sie aktuell, siehe
+# README.md "Pins aktuell halten") -- NICHT nur per Tag, damit ein
+# geaenderter Tag nicht unbeobachtet eine andere SBOM-/Scan-Engine-Version
+# auf den Host zieht.
+Environment=SYFT_IMAGE=anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+Environment=GRYPE_IMAGE=anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c
+Environment=CONFIG_REV_CMD=git -C /opt/docker rev-parse HEAD
+ExecStart=/usr/bin/bash /opt/docker/vendor/homelab-tools/inventory/host-inventory.sh
