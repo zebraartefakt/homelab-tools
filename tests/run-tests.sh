@@ -403,6 +403,69 @@ test_tmpdir_unwritable() {
 run_test "main(): nicht beschreibbares geerbtes TMPDIR -> Skript ignoriert es (eigenes TMPDIR unter OUTPUT_DIR) und funktioniert" test_tmpdir_unwritable
 
 # =============================================================================
+echo "== Integration: main() mit auf runtimeInputs beschraenktem PATH =="
+# Regressionstest fuer den G12/v0.1.1-Bug "hostname: command not found": die
+# obigen Tests haengen "$PATH" (das volle, geerbte PATH der Testumgebung) ans
+# Ende an -- ein Kommando, das im Skript aufgerufen aber in
+# nix/host-inventory-package.nix's runtimeInputs vergessen wurde, faellt
+# dadurch unbemerkt durch, wenn es zufaellig trotzdem irgendwo im geerbten
+# PATH der Testumgebung installiert ist (so wie "hostname" hier im
+# claude-runner-Container, aber nicht im von writeShellApplication
+# zusammengestellten PATH auf G12). Dieser Test baut ein PATH NUR aus
+# Symlinks auf die in runtimeInputs gelisteten Pakete (bzw. deren
+# Fixture-Stubs) zusammen, ohne Fallback auf das geerbte PATH.
+
+build_runtimeinputs_only_bindir() {
+  local dir="$1" bin real
+  mkdir -p "$dir"
+  # coreutils/gnugrep/gnused/gawk: vom Testhost uebernommen -- das sind die
+  # Pakete, die nix/host-inventory-package.nix als runtimeInputs listet,
+  # hier nur unter ihren realen Binary-Namen gespiegelt. "bash" ist fuer die
+  # "#!/usr/bin/env bash"-Shebang der untenstehenden Fixture-Stubs noetig
+  # (ein reines Test-Artefakt -- echte syft/grype/docker/ss/systemctl-
+  # Binaries sind native ELF-Programme ohne diese Anforderung).
+  for bin in mktemp date mv rm mkdir sort head tr wc printf uname cat dirname \
+             grep sed awk bash; do
+    real="$(command -v "$bin" 2>/dev/null)" || { not_ok "Testhost hat kein '$bin', Test kann nicht laufen"; return 1; }
+    ln -sf "$real" "$dir/$bin"
+  done
+  ln -sf "$(command -v jq)" "$dir/jq"
+  # git: nur fuer den required_bins-Preflight benoetigt -- CONFIG_REV_CMD
+  # bleibt in diesem Test leer, git wird also nie tatsaechlich ausgefuehrt.
+  ln -sf "$(command -v git)" "$dir/git"
+  for bin in syft grype docker ss systemctl; do
+    ln -sf "$FIXTURES/fake-bin-ok/$bin" "$dir/$bin"
+  done
+}
+
+test_restricted_runtimeinputs_path() {
+  local out_dir bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-restricted-$$"
+  bin_dir="$TESTS_DIR/.tmp-bin-restricted-$$"
+  rm -rf "$out_dir" "$bin_dir"
+  build_runtimeinputs_only_bindir "$bin_dir" || { rm -rf "$out_dir" "$bin_dir"; return; }
+
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  HOST_NAME="" \
+  PATH="$bin_dir" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+  rc=$?
+  local log host_name=""
+  log="$(cat "$out_dir.log" 2>/dev/null)"
+  [ -d "$out_dir/latest" ] && host_name="$(jq -r '.host' "$out_dir/latest/host.json" 2>/dev/null)"
+  rm -rf "$out_dir" "$out_dir.log" "$bin_dir"
+
+  [ "$rc" -eq 0 ] || { not_ok "Skript sollte mit einem auf runtimeInputs beschraenkten PATH erfolgreich laufen, bekommen rc=$rc (Log: $log)"; return; }
+  [ -n "$host_name" ] && [ "$host_name" != "null" ] || { not_ok "HOST_NAME-Fallback lieferte keinen Namen unter restriktivem PATH (Log: $log)"; return; }
+  ok
+}
+run_test "main(): laeuft mit auf runtimeInputs-Binaries beschraenktem PATH (kein externes 'hostname' verfuegbar) -- HOST_NAME-Fallback nutzt 'uname -n'" test_restricted_runtimeinputs_path
+
+# =============================================================================
 echo "== Integration: main() Fehlerpfad (hart benoetigtes Werkzeug fehlt) =="
 
 test_errorpath_hard() {
@@ -430,6 +493,29 @@ test_errorpath_hard() {
   ok
 }
 run_test "main(): fehlendes 'ss' bricht VOR jedem Schreibzugriff ab (kein latest/, kein OUTPUT_DIR)" test_errorpath_hard
+
+# =============================================================================
+echo "== Nix-Modul: CONFIG_REV_CMD-Quoting (host-inventory-module.nix) =="
+# Regressionstest fuer den G12/v0.1.1-Bug, bei dem CONFIG_REV_CMD mit
+# Leerzeichen (z.B. "git -C /opt/vps-nixos rev-parse HEAD") als roher,
+# selbstgebauter String in "serviceConfig.Environment" landete -- systemd
+# splittet eine unquotierte "Environment="-Zeile an jedem Leerzeichen in
+# mehrere Variablen. Volle Verifikation braucht echtes Nix (per "environment
+# = {...}" ausgewertet + "nix flake check", siehe README.md "Tests"); hier
+# nur die statische Pruefung, dass das Modul weiterhin ueber das quotierende
+# "environment"-Attrset laeuft statt ueber einen handgebauten String.
+MODULE_FILE="$REPO_DIR/nix/host-inventory-module.nix"
+
+test_module_uses_environment_attrset() {
+  grep -qE '^\s*environment\s*=' "$MODULE_FILE" \
+    || { not_ok "Modul sollte CONFIG_REV_CMD/OUTPUT_DIR/... ueber ein 'environment = {...}'-Attrset setzen (korrektes Quoting durch systemd-lib.nix), nicht ueber eine selbstgebaute 'Environment'-Liste"; return; }
+  grep -qE 'CONFIG_REV_CMD[[:space:]]*=[[:space:]]*cfg\.configRevCommand' "$MODULE_FILE" \
+    || { not_ok "CONFIG_REV_CMD sollte unveraendert (kein String-Zusammenbau) aus cfg.configRevCommand uebernommen werden"; return; }
+  grep -qE '"CONFIG_REV_CMD=\$\{' "$MODULE_FILE" \
+    && { not_ok "Modul baut CONFIG_REV_CMD weiterhin als rohen 'NAME=\${...}'-String zusammen -- das zerschneidet Leerzeichen in der generierten Unit"; return; }
+  ok
+}
+run_test "host-inventory-module.nix: CONFIG_REV_CMD laeuft ueber das quotierende 'environment'-Attrset, nicht ueber einen rohen String" test_module_uses_environment_attrset
 
 # =============================================================================
 echo

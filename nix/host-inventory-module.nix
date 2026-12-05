@@ -73,6 +73,23 @@ in
         "docker.service"
       ];
       wants = [ "network-online.target" ];
+      # "environment" statt handgebauter "Environment"-Zeilen in serviceConfig:
+      # NixOS quotet jeden Wert hier selbst korrekt (ueber toJSON, siehe
+      # nixos/lib/systemd-lib.nix) -- ein CONFIG_REV_CMD mit Leerzeichen (z.B.
+      # "git -C /opt/vps-nixos rev-parse HEAD") wuerde als per String-
+      # Interpolation zusammengebaute "Environment"-Listenzeile von systemd
+      # am Leerzeichen in mehrere Variablen zerschnitten statt als ein Wert
+      # uebernommen.
+      environment =
+        {
+          OUTPUT_DIR = cfg.outputDir;
+          GRYPE_CACHE_DIR = cfg.grypeCacheDir;
+          TOOL_MODE = "native";
+        }
+        // lib.optionalAttrs (cfg.configRevCommand != null) {
+          CONFIG_REV_CMD = cfg.configRevCommand;
+        }
+        // cfg.extraEnv;
       serviceConfig = {
         Type = "oneshot";
         StateDirectory = "host-inventory";
@@ -83,13 +100,6 @@ in
         IOSchedulingClass = "idle";
         MemoryMax = "2G";
         TimeoutStartSec = "30min";
-        Environment = [
-          "OUTPUT_DIR=${cfg.outputDir}"
-          "GRYPE_CACHE_DIR=${cfg.grypeCacheDir}"
-          "TOOL_MODE=native"
-        ]
-        ++ lib.optional (cfg.configRevCommand != null) "CONFIG_REV_CMD=${cfg.configRevCommand}"
-        ++ (lib.mapAttrsToList (name: value: "${name}=${value}") cfg.extraEnv);
         ExecStart = "${lib.getExe cfg.package}";
       };
     };

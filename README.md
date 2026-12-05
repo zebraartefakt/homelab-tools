@@ -98,7 +98,7 @@ geschrieben**, nur eben mit Lücken (fehlende `sbom`/kein passender
 
 Fehlt dagegen ein hart benötigtes Werkzeug komplett (siehe
 `REQUIRED_BINS` im Skript -- `jq`, `date`, `awk`, `git`, `ss`, `systemctl`,
-`mktemp`, plus `syft`+`grype` bei `TOOL_MODE=native` bzw. `docker` bei
+`mktemp`, `uname`, plus `syft`+`grype` bei `TOOL_MODE=native` bzw. `docker` bei
 `TOOL_MODE=docker`), bricht das Skript VOR jedem Schreibzugriff ab (kein
 `latest/`, kein `OUTPUT_DIR` wird überhaupt angelegt) -- das ist ein
 Konfigurationsfehler, kein tolerierbarer Scan-Teilausfall.
@@ -139,7 +139,7 @@ Netzanbindung.
 | `TOOL_MODE` | `native` | `native` (syft/grype im `PATH`, NixOS) oder `docker` (gepinnte Images, Flatcar) |
 | `SYFT_IMAGE` / `GRYPE_IMAGE` | `anchore/syft:v1.57.2` / `anchore/grype:v0.122.1` | Nur bei `TOOL_MODE=docker` relevant |
 | `CONFIG_REV_CMD` | _(leer)_ | Befehl, dessen Ausgabe als `config_rev` übernommen wird (z.B. `git -C /opt/docker rev-parse HEAD`) |
-| `HOST_NAME` | `$(hostname)` | Übersteuert `host.json`.`host` |
+| `HOST_NAME` | `$(uname -n)` | Übersteuert `host.json`.`host` |
 | `CONTAINER_MEMORY` | `768m` | `--memory`-Limit für die `docker run`-Aufrufe in `TOOL_MODE=docker` (syft/grype hängen dabei in eigenen Cgroups, ein systemd-`MemoryMax` auf der orchestrierenden Unit erfasst sie nicht) |
 
 ## Nutzung

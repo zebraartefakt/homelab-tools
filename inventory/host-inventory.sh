@@ -32,7 +32,7 @@ TOOL_MODE="${TOOL_MODE:-native}"
 SYFT_IMAGE="${SYFT_IMAGE:-anchore/syft:v1.57.2}"
 GRYPE_IMAGE="${GRYPE_IMAGE:-anchore/grype:v0.122.1}"
 CONFIG_REV_CMD="${CONFIG_REV_CMD:-}"
-HOST_NAME="${HOST_NAME:-$(hostname)}"
+HOST_NAME="${HOST_NAME:-$(uname -n)}"
 CONTAINER_MEMORY="${CONTAINER_MEMORY:-768m}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 FLATCAR_RELEASE_FILE="${FLATCAR_RELEASE_FILE:-/usr/share/flatcar/release}"
@@ -207,7 +207,7 @@ main() {
     *) echo "host-inventory: TOOL_MODE muss 'native' oder 'docker' sein, nicht '$TOOL_MODE'." >&2; exit 1 ;;
   esac
 
-  local required_bins="jq date awk git ss systemctl mktemp"
+  local required_bins="jq date awk git ss systemctl mktemp uname"
   if [ "$TOOL_MODE" = "native" ]; then
     required_bins="$required_bins syft grype"
   else
