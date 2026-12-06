@@ -32,7 +32,7 @@ Host-Repos** -- siehe `CLAUDE.md`.
 $OUTPUT_DIR/
   latest/
     host.json       -- Inventar, Schema siehe unten
-    status.json      -- {ok, generated_at, duration_s, errors: [...]}
+    status.json      -- {ok, generated_at, duration_s, errors: [...], warnings: [...]}
     sbom/*.spdx.json  -- SPDX-2.3-JSON, ein Dokument je Image + "host.spdx.json"
     grype/*.json      -- grype-Rohausgaben (-o json), eine Datei je SBOM
     vulns.json        -- alle grype-Ergebnisse vereinheitlicht (s.u.)
@@ -88,13 +88,19 @@ Image) hinweg vereinheitlicht:
 #### `status.json`
 
 ```jsonc
-{ "ok": true, "generated_at": "2026-12-05T07:30:00Z", "duration_s": 42, "errors": [] }
+{ "ok": true, "generated_at": "2026-12-05T07:30:00Z", "duration_s": 42, "errors": [], "warnings": [] }
 ```
 
 `ok: false` heißt: mindestens ein Scan-Schritt ist fehlgeschlagen (Image weg,
 Tool-Fehler, ...) -- `errors` listet sie. **`latest/` wird trotzdem
 geschrieben**, nur eben mit Lücken (fehlende `sbom`/kein passender
 `vulns.json`-Eintrag) -- ein Teilausfall verwirft nie den ganzen Lauf.
+
+`warnings` (additiv, optional -- ältere Konsumenten, die das Feld nicht
+kennen, bleiben kompatibel) listet Probleme, die `ok` NICHT beeinflussen,
+weil sie kein Scan-Ergebnis betreffen, z.B. ein nicht auflösbares
+`config_rev` (`CONFIG_REV_CMD` fehlgeschlagen/leer) -- das ist ein
+Metadatum, die SBOM-/Vuln-Scans bleiben davon unberührt gültig.
 
 Fehlt dagegen ein hart benötigtes Werkzeug komplett (siehe
 `REQUIRED_BINS` im Skript -- `jq`, `date`, `awk`, `git`, `ss`, `systemctl`,

@@ -326,6 +326,61 @@ test_happy_path() {
 }
 run_test "main(): gestubbtes syft+grype -> ok=true, latest/ schema-konform" test_happy_path
 
+# =============================================================================
+echo "== Integration: main() CONFIG_REV_CMD schlaegt fehl (G12/v0.1.2-Bug) =="
+# Regressionstest fuer den G12/v0.1.2-Bug: CONFIG_REV_CMD lief ueber
+# "bash -c ..." mit "2>/dev/null" -- auf G12 fehlte "bash" im von
+# writeShellApplication zusammengestellten PATH (nur runtimeInputs, "bash"
+# ist dort nur Shebang-Interpreter, kein runtimeInput), wodurch
+# CONFIG_REV_CMD mit "bash: command not found" fehlschlug, aber wegen des
+# verschluckten stderr unsichtbar blieb UND status.ok faelschlich auf
+# false zog, obwohl alle Scan-Ergebnisse gueltig waren.
+test_config_rev_warning() {
+  local out_dir jq_bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-configrev-$$"
+  jq_bin_dir="$(dirname "$(command -v jq)")"
+  rm -rf "$out_dir"
+
+  CONFIG_REV_CMD="definitely-not-a-real-command-xyz" \
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  HOST_NAME="test-host" \
+  PATH="$FIXTURES/fake-bin-ok:$jq_bin_dir:$PATH" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+  rc=$?
+  if [ ! -d "$out_dir/latest" ]; then
+    not_ok "latest/ wurde bei fehlschlagendem CONFIG_REV_CMD nicht geschrieben (Log: $(cat "$out_dir.log" 2>/dev/null))"
+    rm -rf "$out_dir" "$out_dir.log"
+    return
+  fi
+  local ok_val errcount warncount warntext config_rev_val
+  ok_val="$(jq -r '.ok' "$out_dir/latest/status.json")"
+  errcount="$(jq '.errors | length' "$out_dir/latest/status.json")"
+  warncount="$(jq '.warnings | length' "$out_dir/latest/status.json")"
+  warntext="$(jq -r '.warnings[0]' "$out_dir/latest/status.json")"
+  config_rev_val="$(jq -r '.config_rev' "$out_dir/latest/host.json")"
+  rm -rf "$out_dir" "$out_dir.log"
+
+  [ "$rc" -eq 0 ] || { not_ok "Skript sollte bei fehlschlagendem CONFIG_REV_CMD trotzdem mit 0 enden, bekommen $rc"; return; }
+  [ "$ok_val" = "true" ] || { not_ok "status.ok sollte trotz fehlschlagendem CONFIG_REV_CMD 'true' bleiben (config_rev ist Metadatum, kein Scan-Ergebnis), bekommen '$ok_val'"; return; }
+  [ "$errcount" -eq 0 ] || { not_ok "status.errors sollte bei einem reinen config_rev-Problem leer bleiben, bekommen $errcount Eintraege"; return; }
+  [ "$warncount" -ge 1 ] || { not_ok "status.warnings sollte mind. 1 Eintrag haben"; return; }
+  case "$warntext" in
+    *config_rev*) ;;
+    *) not_ok "warnings[0] sollte 'config_rev' erwaehnen, bekommen '$warntext'"; return ;;
+  esac
+  case "$warntext" in
+    *"command not found"*|*"definitely-not-a-real-command-xyz"*) ;;
+    *) not_ok "warnings[0] sollte den stderr-Grund des fehlgeschlagenen CONFIG_REV_CMD enthalten statt ihn zu verschlucken, bekommen '$warntext'"; return ;;
+  esac
+  [ "$config_rev_val" = "null" ] || { not_ok "host.json config_rev sollte bei fehlschlagendem CONFIG_REV_CMD null sein, bekommen '$config_rev_val'"; return; }
+  ok
+}
+run_test "main(): fehlschlagendes CONFIG_REV_CMD -> ok=true + warnings gefuellt (mit Grund), errors bleibt leer" test_config_rev_warning
+
 test_rotation() {
   local out_dir jq_bin_dir rc1 rc2
   out_dir="$TESTS_DIR/.tmp-run-rot-$$"
@@ -430,8 +485,10 @@ build_runtimeinputs_only_bindir() {
     ln -sf "$real" "$dir/$bin"
   done
   ln -sf "$(command -v jq)" "$dir/jq"
-  # git: nur fuer den required_bins-Preflight benoetigt -- CONFIG_REV_CMD
-  # bleibt in diesem Test leer, git wird also nie tatsaechlich ausgefuehrt.
+  # git: fuer den required_bins-Preflight UND fuer CONFIG_REV_CMD (siehe
+  # test_restricted_runtimeinputs_path unten -- Regressionstest fuer den
+  # G12/v0.1.2-Bug, bei dem CONFIG_REV_CMD ueber ein per PATH aufgeloestes
+  # "bash" lief, das in runtimeInputs fehlte).
   ln -sf "$(command -v git)" "$dir/git"
   for bin in syft grype docker ss systemctl; do
     ln -sf "$FIXTURES/fake-bin-ok/$bin" "$dir/$bin"
@@ -445,6 +502,7 @@ test_restricted_runtimeinputs_path() {
   rm -rf "$out_dir" "$bin_dir"
   build_runtimeinputs_only_bindir "$bin_dir" || { rm -rf "$out_dir" "$bin_dir"; return; }
 
+  CONFIG_REV_CMD="git -C $REPO_DIR rev-parse HEAD" \
   OUTPUT_DIR="$out_dir" \
   GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
   TOOL_MODE=native \
@@ -454,16 +512,20 @@ test_restricted_runtimeinputs_path() {
   PATH="$bin_dir" \
     bash "$SCRIPT" >"$out_dir.log" 2>&1
   rc=$?
-  local log host_name=""
+  local log host_name="" config_rev_val=""
   log="$(cat "$out_dir.log" 2>/dev/null)"
-  [ -d "$out_dir/latest" ] && host_name="$(jq -r '.host' "$out_dir/latest/host.json" 2>/dev/null)"
+  if [ -d "$out_dir/latest" ]; then
+    host_name="$(jq -r '.host' "$out_dir/latest/host.json" 2>/dev/null)"
+    config_rev_val="$(jq -r '.config_rev' "$out_dir/latest/host.json" 2>/dev/null)"
+  fi
   rm -rf "$out_dir" "$out_dir.log" "$bin_dir"
 
   [ "$rc" -eq 0 ] || { not_ok "Skript sollte mit einem auf runtimeInputs beschraenkten PATH erfolgreich laufen, bekommen rc=$rc (Log: $log)"; return; }
   [ -n "$host_name" ] && [ "$host_name" != "null" ] || { not_ok "HOST_NAME-Fallback lieferte keinen Namen unter restriktivem PATH (Log: $log)"; return; }
+  [ -n "$config_rev_val" ] && [ "$config_rev_val" != "null" ] || { not_ok "config_rev sollte unter auf runtimeInputs beschraenktem PATH (CONFIG_REV_CMD laeuft ueber 'eval', nicht ueber ein per PATH aufgeloestes 'bash') gefuellt sein (Log: $log)"; return; }
   ok
 }
-run_test "main(): laeuft mit auf runtimeInputs-Binaries beschraenktem PATH (kein externes 'hostname' verfuegbar) -- HOST_NAME-Fallback nutzt 'uname -n'" test_restricted_runtimeinputs_path
+run_test "main(): laeuft mit auf runtimeInputs-Binaries beschraenktem PATH (kein externes 'hostname' verfuegbar) -- HOST_NAME-Fallback nutzt 'uname -n', CONFIG_REV_CMD liefert config_rev" test_restricted_runtimeinputs_path
 
 # =============================================================================
 echo "== Integration: main() Fehlerpfad (hart benoetigtes Werkzeug fehlt) =="

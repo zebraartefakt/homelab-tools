@@ -45,6 +45,15 @@ note_error() {
   log "FEHLER: $1"
 }
 
+# Wie note_error(), aber fuer Probleme, die den Lauf nicht ungueltig machen
+# (z.B. config_rev: ein Metadatum, kein Scan-Ergebnis) -- landet in
+# status.json unter "warnings" statt "errors" und zieht "ok" NICHT auf
+# false, siehe README.md "Schnittstelle".
+note_warning() {
+  printf '%s\n' "$1" >>"$WARNINGS_FILE"
+  log "WARNUNG: $1"
+}
+
 # --- OS-Erkennung -----------------------------------------------------------
 # Setzt OS_ID (nixos|flatcar|<sonst /etc/os-release ID>), OS_NAME, OS_VERSION,
 # OS_BUILD_ID, OS_EXTRA_JSON (Feldname->Wert, hostspezifische Zusatzfelder,
@@ -224,7 +233,9 @@ main() {
   mkdir -p "$OUTPUT_DIR" "$GRYPE_CACHE_DIR"
   WORK_DIR="$(mktemp -d "$OUTPUT_DIR/.work-XXXXXX")"
   ERRORS_FILE="$WORK_DIR/errors"
+  WARNINGS_FILE="$WORK_DIR/warnings"
   : >"$ERRORS_FILE"
+  : >"$WARNINGS_FILE"
   SCRATCH_DIR="$WORK_DIR/scratch"
   TOOL_TMP_DIR="$WORK_DIR/tool-tmp"
   mkdir -p "$SCRATCH_DIR" "$TOOL_TMP_DIR"
@@ -244,11 +255,20 @@ main() {
   KERNEL=$(uname -r)
   UPTIME_S=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 
+  # "eval" statt "bash -c": CONFIG_REV_CMD laeuft damit im aktuellen
+  # Interpreter statt ein externes "bash" ueber PATH aufzuloesen -- auf G12
+  # fehlte "bash" im von writeShellApplication zusammengestellten PATH
+  # (nur die runtimeInputs-Pakete, "bash" ist dort nur die Shebang, kein
+  # runtimeInput), wodurch CONFIG_REV_CMD mit "bash: command not found"
+  # fehlschlug, aber wegen "2>/dev/null" unsichtbar blieb.
   CONFIG_REV=""
   if [ -n "$CONFIG_REV_CMD" ]; then
-    CONFIG_REV=$(bash -c "$CONFIG_REV_CMD" 2>/dev/null || true)
+    CONFIG_REV=$(eval "$CONFIG_REV_CMD" 2>"$SCRATCH_DIR/config_rev.err") || true
   fi
-  [ -z "$CONFIG_REV" ] && [ -n "$CONFIG_REV_CMD" ] && note_error "config_rev: CONFIG_REV_CMD ('$CONFIG_REV_CMD') lieferte keinen Wert."
+  if [ -z "$CONFIG_REV" ] && [ -n "$CONFIG_REV_CMD" ]; then
+    config_rev_reason=$(tail -n1 "$SCRATCH_DIR/config_rev.err" 2>/dev/null || true)
+    note_warning "config_rev: CONFIG_REV_CMD ('$CONFIG_REV_CMD') lieferte keinen Wert${config_rev_reason:+: $config_rev_reason}."
+  fi
 
   # --- 2. Laufende Container --------------------------------------------------
   local containers_tsv="$SCRATCH_DIR/containers.tsv"
@@ -411,8 +431,10 @@ main() {
     --arg generated_at "$GENERATED_AT" \
     --argjson duration_s "$duration_s" \
     --rawfile errors_raw "$ERRORS_FILE" \
+    --rawfile warnings_raw "$WARNINGS_FILE" \
     '($errors_raw | split("\n") | map(select(length>0))) as $errors
-     | { ok: ($errors | length == 0), generated_at: $generated_at, duration_s: $duration_s, errors: $errors }' \
+     | ($warnings_raw | split("\n") | map(select(length>0))) as $warnings
+     | { ok: ($errors | length == 0), generated_at: $generated_at, duration_s: $duration_s, errors: $errors, warnings: $warnings }' \
     >"$TMP_DIR/status.json"
 
   # --- 11. Atomar einhaengen: previous <- latest, latest <- TMP_DIR ----------
@@ -424,7 +446,7 @@ main() {
 
   local ok
   ok=$(jq -r '.ok' "$OUTPUT_DIR/latest/status.json")
-  log "fertig in ${duration_s}s, ok=$ok, $(wc -l <"$ERRORS_FILE") Fehler, ${#images[@]} Image(s)."
+  log "fertig in ${duration_s}s, ok=$ok, $(wc -l <"$ERRORS_FILE") Fehler, $(wc -l <"$WARNINGS_FILE") Warnung(en), ${#images[@]} Image(s)."
   [ "$ok" = "true" ]
 }
 
