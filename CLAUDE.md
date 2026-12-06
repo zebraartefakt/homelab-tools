@@ -5,6 +5,14 @@ mediaserver-stacks) und `G12` (NixOS, vps-nixos) beide brauchen. Konsumiert
 als Flake-Input (NixOS) bzw. Vendor-Checkout/Submodul (Flatcar) -- siehe
 README.md.
 
+Aktuelle Bausteine (siehe README.md "Gemeinsame Bausteine" für die volle
+Tabelle): Host-Inventar (`inventory/host-inventory.sh`) und
+failed-units-watcher (`watchers/failed-units-watcher.sh`,
+`nixosModules.failed-units-watcher`). Host-/Runner-spezifische Logik (z.B.
+G12s claude-runner-Triage-Job) gehört NICHT in diese Bausteine selbst,
+sondern wird -- wo nötig -- über eine optionale Hook-Option angebunden
+(siehe `alertHookCommand` bei failed-units-watcher).
+
 ## Regeln
 
 - **Hostneutral bleiben.** Alles Host-/OS-Spezifische gehört in klar

@@ -1,4 +1,4 @@
 .PHONY: test
 
 test:
-	@bash tests/run-tests.sh
+	@bash run-tests.sh
