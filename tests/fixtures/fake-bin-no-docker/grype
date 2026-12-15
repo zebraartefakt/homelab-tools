@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+next_is_file=0
+for a in "$@"; do
+  if [ "$next_is_file" = "1" ]; then out="$a"; next_is_file=0; continue; fi
+  case "$a" in
+    --file) next_is_file=1 ;;
+  esac
+done
+[ -n "$out" ] || { echo "stub-grype: no --file ... found" >&2; exit 1; }
+mkdir -p "$(dirname "$out")"
+cat > "$out" <<'JSON'
+{"matches":[]}
+JSON

@@ -55,6 +55,24 @@ in
       description = "CONFIG_REV_CMD -- Befehl, dessen Ausgabe als config_rev in host.json landet.";
     };
 
+    containers = lib.mkOption {
+      type = lib.types.enum [
+        "auto"
+        "docker"
+        "none"
+      ];
+      default = "auto";
+      description = ''
+        CONTAINERS -- wie hart ein fehlendes/nicht erreichbares docker
+        gewertet wird. "auto": fehlendes docker-Binary ist auf einem Host
+        ganz ohne Container-Runtime der Normalzustand (Warnung statt
+        Fehler), ein erreichbares, aber kaputtes docker bleibt ein Fehler.
+        "docker": fehlendes/kaputtes docker ist immer ein Fehler (fuer
+        Hosts, auf denen docker vorausgesetzt wird). "none": Container-/
+        Image-Inventar wird ganz uebersprungen, ohne Warnung.
+      '';
+    };
+
     extraEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -85,6 +103,7 @@ in
           OUTPUT_DIR = cfg.outputDir;
           GRYPE_CACHE_DIR = cfg.grypeCacheDir;
           TOOL_MODE = "native";
+          CONTAINERS = cfg.containers;
         }
         // lib.optionalAttrs (cfg.configRevCommand != null) {
           CONFIG_REV_CMD = cfg.configRevCommand;

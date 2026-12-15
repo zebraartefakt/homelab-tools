@@ -65,6 +65,7 @@ halbfertigen Stand; das alte `latest/` wandert vorher nach `previous/`.
   "units": { "running": ["docker.service", "..."], "failed": [], "timers": [{"unit": "...", "next": "...", "last": "..."}] },
   "listening": [{"proto": "tcp", "addr": "0.0.0.0", "port": 443, "process": "traefik"}],
   "containers": [{"name": "traefik", "image": "traefik:v3.0", "created": "...", "status": "Up 4 days", "ports": ["0.0.0.0:443->443/tcp"]}],
+  "containers_collected": true,  // false: CONTAINERS=none oder docker fehlt/nicht erreichbar, siehe status.warnings/errors
   "images": [{"ref": "traefik:v3.0", "digest": "traefik@sha256:...", "sbom": "sbom/traefik_v3.0.spdx.json"}]
 }
 ```
@@ -72,6 +73,16 @@ halbfertigen Stand; das alte `latest/` wandert vorher nach `previous/`.
 `os.extra` ist ein offenes, hostspezifisches Zusatzobjekt (z.B. Flatcars
 `FLATCAR_BOARD`/`FLATCAR_VERSION_ID` aus `/usr/share/flatcar/release`) --
 Konsumenten sollten nur die oben gezeigten Kernfelder voraussetzen.
+
+`containers_collected` (additiv, optional -- ältere Konsumenten, die das
+Feld nicht kennen, bleiben kompatibel, siehe `CLAUDE.md` "Schnittstellen
+stabil halten") zeigt an, ob `containers`/`images` tatsächlich gegen einen
+Docker-Daemon erfasst wurden (`true`) oder der Container-Teil übersprungen
+wurde (`false`, z.B. `CONTAINERS=none` oder auf einem Host ganz ohne
+Docker). `containers`/`images` bleiben in beiden Fällen Arrays (leer statt
+fehlend) -- das Array selbst sagt nicht, ob "leer, weil erfasst und keine
+Treffer" oder "leer, weil übersprungen" zutrifft, dafür ist
+`containers_collected` da.
 
 #### `vulns.json`
 
@@ -107,7 +118,12 @@ geschrieben**, nur eben mit Lücken (fehlende `sbom`/kein passender
 kennen, bleiben kompatibel) listet Probleme, die `ok` NICHT beeinflussen,
 weil sie kein Scan-Ergebnis betreffen, z.B. ein nicht auflösbares
 `config_rev` (`CONFIG_REV_CMD` fehlgeschlagen/leer) -- das ist ein
-Metadatum, die SBOM-/Vuln-Scans bleiben davon unberührt gültig.
+Metadatum, die SBOM-/Vuln-Scans bleiben davon unberührt gültig. Ebenso ein
+unter `CONTAINERS=auto` fehlendes docker-Binary (Normalzustand auf einem
+Host ganz ohne Container-Runtime, siehe `containers_collected` oben) --
+ein per `CONTAINERS` erreichbares, aber kaputtes docker (`docker info`
+schlägt fehl) bleibt dagegen in jedem Modus außer `none` ein Fehler in
+`errors`, ok wird dadurch `false`.
 
 Fehlt dagegen ein hart benötigtes Werkzeug komplett (siehe
 `REQUIRED_BINS` im Skript -- `jq`, `date`, `awk`, `git`, `ss`, `systemctl`,
@@ -150,6 +166,7 @@ Netzanbindung.
 | `OUTPUT_DIR` | `/var/lib/host-inventory` | Ziel für `latest`/`previous` |
 | `GRYPE_CACHE_DIR` | `/var/cache/grype` | Persistenter grype-DB-Cache -- **nie `/tmp`** |
 | `TOOL_MODE` | `native` | `native` (syft/grype im `PATH`, NixOS) oder `docker` (gepinnte Images, Flatcar) |
+| `CONTAINERS` | `auto` | `auto` (fehlendes docker-Binary = Warnung, ein erreichbares, aber kaputtes docker bleibt Fehler), `docker` (fehlendes/kaputtes docker ist immer ein Fehler, fuer Hosts wie media, die docker voraussetzen), `none` (Container-/Image-Inventar ganz uebersprungen, ohne Warnung) |
 | `SYFT_IMAGE` / `GRYPE_IMAGE` | `anchore/syft:v1.57.2` / `anchore/grype:v0.122.1` | Nur bei `TOOL_MODE=docker` relevant |
 | `CONFIG_REV_CMD` | _(leer)_ | Befehl, dessen Ausgabe als `config_rev` übernommen wird (z.B. `git -C /opt/docker rev-parse HEAD`) |
 | `HOST_NAME` | `$(uname -n)` | Übersteuert `host.json`.`host` |
@@ -181,17 +198,19 @@ Netzanbindung.
 
 Optionen: `enable`, `package`, `schedule` (OnCalendar-Liste, Default
 07:30/19:30 Europe/Berlin), `outputDir`, `grypeCacheDir`, `configRevCommand`,
-`extraEnv`. Das Modul setzt `TOOL_MODE=native` und bringt `syft`/`grype` über
-`runtimeInputs` mit (siehe `nix/host-inventory-package.nix`).
+`containers` (`auto`/`docker`/`none`, Default `auto` -- siehe
+`CONTAINERS` oben), `extraEnv`. Das Modul setzt `TOOL_MODE=native` und bringt
+`syft`/`grype` über `runtimeInputs` mit (siehe `nix/host-inventory-package.nix`).
 
 ### Flatcar (Vendor-Checkout/Submodul)
 
 Flatcar hat keinen Paketmanager für ein Flake -- `mediaserver-stacks`
 checkt dieses Repo stattdessen z.B. unter `vendor/homelab-tools/` aus und
 installiert die Vorlagen aus `flatcar/` (`host-inventory.service`,
-`host-inventory.timer`) nach `/etc/systemd/system/`, mit `TOOL_MODE=docker`
-und digest-gepinnten `SYFT_IMAGE`/`GRYPE_IMAGE` (von `renovate.json` aktuell
-gehalten). Details/Pfadanpassung siehe Kommentare in den Unit-Dateien.
+`host-inventory.timer`) nach `/etc/systemd/system/`, mit `TOOL_MODE=docker`,
+`CONTAINERS=docker` (media betreibt dauerhaft Container, siehe `CONTAINERS`
+oben) und digest-gepinnten `SYFT_IMAGE`/`GRYPE_IMAGE` (von `renovate.json`
+aktuell gehalten). Details/Pfadanpassung siehe Kommentare in den Unit-Dateien.
 
 ### Tests
 
@@ -349,6 +368,23 @@ separate Versionsdatei -- die Tag-Message selbst ist der Changelog-Eintrag
 nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
 
 ### Unreleased
+
+- **host-inventory: `CONTAINERS=auto|docker|none`** -- behebt den Bug, dass
+  ein Host ganz ohne Container-Runtime (z.B. G12) ein fehlendes docker
+  dauerhaft als Fehler (`ok=false`) wertete, obwohl das dort der
+  Normalzustand ist. Neuer Default `auto`: fehlendes docker-Binary wird zur
+  Warnung statt Fehler, ein erreichbares, aber kaputtes docker (`docker info`
+  schlägt fehl) bleibt weiterhin ein Fehler. `docker` erzwingt das bisherige
+  Verhalten (fehlendes/kaputtes docker = Fehler, fuer Hosts wie media, die
+  docker voraussetzen) -- die mitgelieferte Flatcar-Vorlage
+  (`flatcar/host-inventory.service`) setzt das jetzt explizit. `none`
+  überspringt den Container-/Image-Teil ganz, ohne Warnung. Neue, additive
+  `host.json`-Eigenschaft `containers_collected` (bool) zeigt an, ob
+  `containers`/`images` tatsächlich erfasst wurden. Neue NixOS-Modul-Option
+  `services.host-inventory.containers` (Default `auto`). Noch NICHT
+  geändert: `vps-nixos`, `mediaserver-stacks` (müssten `containers`/
+  `CONTAINERS` jeweils selbst setzen, falls vom neuen Default `auto`
+  abweichend gewünscht).
 
 - **failed-units-watcher als zweiter gemeinsamer Baustein** (K12-Vorbereitung
   Etappe 6b): `watchers/failed-units-watcher.sh` +

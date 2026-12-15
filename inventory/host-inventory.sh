@@ -32,6 +32,7 @@ TOOL_MODE="${TOOL_MODE:-native}"
 SYFT_IMAGE="${SYFT_IMAGE:-anchore/syft:v1.57.2}"
 GRYPE_IMAGE="${GRYPE_IMAGE:-anchore/grype:v0.122.1}"
 CONFIG_REV_CMD="${CONFIG_REV_CMD:-}"
+CONTAINERS="${CONTAINERS:-auto}"
 HOST_NAME="${HOST_NAME:-$(uname -n)}"
 CONTAINER_MEMORY="${CONTAINER_MEMORY:-768m}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
@@ -215,6 +216,10 @@ main() {
     native|docker) ;;
     *) echo "host-inventory: TOOL_MODE muss 'native' oder 'docker' sein, nicht '$TOOL_MODE'." >&2; exit 1 ;;
   esac
+  case "$CONTAINERS" in
+    auto|docker|none) ;;
+    *) echo "host-inventory: CONTAINERS muss 'auto', 'docker' oder 'none' sein, nicht '$CONTAINERS'." >&2; exit 1 ;;
+  esac
 
   local required_bins="jq date awk git ss systemctl mktemp uname"
   if [ "$TOOL_MODE" = "native" ]; then
@@ -271,9 +276,33 @@ main() {
   fi
 
   # --- 2. Laufende Container --------------------------------------------------
+  # CONTAINERS steuert, wie hart ein fehlendes bzw. nicht erreichbares docker
+  # gewertet wird -- auf Hosts ganz ohne Container-Runtime (z.B. G12) ist
+  # "kein docker-Binary" der Normalzustand, kein Teilausfall. CONTAINERS=docker
+  # erzwingt weiterhin das bisherige Verhalten (fehlendes docker = Fehler) fuer
+  # Hosts, auf denen docker vorausgesetzt wird (z.B. media) -- dort darf ein
+  # ploetzlich verschwundenes docker nicht unbemerkt bleiben. Ein per CONTAINERS
+  # erreichbarer, aber fehlschlagender Daemon ("docker info") bleibt in jedem
+  # Modus (ausser "none") ein Fehler -- nur das Fehlen des Binaries wird unter
+  # "auto" zur Warnung herabgestuft. CONTAINERS_COLLECTED landet additiv als
+  # host.json.containers_collected, damit Konsumenten "erfasst" von
+  # "uebersprungen" unterscheiden koennen, ohne den Typ des bestehenden
+  # "containers"-Arrays zu aendern (siehe README.md "Schnittstelle").
   local containers_tsv="$SCRATCH_DIR/containers.tsv"
   : >"$SCRATCH_DIR/containers.ndjson"
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  CONTAINERS_COLLECTED=0
+  if [ "$CONTAINERS" = "none" ]; then
+    :
+  elif ! command -v docker >/dev/null 2>&1; then
+    if [ "$CONTAINERS" = "auto" ]; then
+      note_warning "containers: kein docker-Binary gefunden, Container-/Image-Inventar uebersprungen (CONTAINERS=auto)."
+    else
+      note_error "docker fehlt (CONTAINERS=docker), Container-/Image-Inventar uebersprungen."
+    fi
+  elif ! docker info >/dev/null 2>&1; then
+    note_error "docker info fehlgeschlagen, Container-/Image-Inventar uebersprungen."
+  else
+    CONTAINERS_COLLECTED=1
     docker ps --format '{{.Names}}	{{.Image}}	{{.CreatedAt}}	{{.Status}}	{{.Ports}}' >"$containers_tsv" \
       || note_error "docker ps fehlgeschlagen."
     local c_name c_image c_created c_status c_ports
@@ -285,8 +314,6 @@ main() {
           ports: ($ports | select(length>0) // "" | split(", ") | map(select(length>0))) }
       ' >>"$SCRATCH_DIR/containers.ndjson"
     done <"$containers_tsv"
-  else
-    note_error "docker info fehlgeschlagen oder docker fehlt, Container-/Image-Inventar uebersprungen."
   fi
   jq -s '.' "$SCRATCH_DIR/containers.ndjson" >"$SCRATCH_DIR/containers.json"
 
@@ -392,6 +419,8 @@ main() {
     || { echo "[]" >"$SCRATCH_DIR/units-timers.json"; note_error "systemctl list-timers fehlgeschlagen."; }
 
   # --- 9. host.json zusammensetzen --------------------------------------------
+  local containers_collected_json="false"
+  [ "$CONTAINERS_COLLECTED" -eq 1 ] && containers_collected_json="true"
   jq -n \
     --argjson schema "$SCHEMA" \
     --arg host "$HOST_NAME" \
@@ -403,6 +432,7 @@ main() {
     --arg kernel "$KERNEL" \
     --argjson uptime_s "$UPTIME_S" \
     --arg config_rev "$CONFIG_REV" \
+    --argjson containers_collected "$containers_collected_json" \
     --slurpfile units_running "$SCRATCH_DIR/units-running.json" \
     --slurpfile units_failed "$SCRATCH_DIR/units-failed.json" \
     --slurpfile units_timers "$SCRATCH_DIR/units-timers.json" \
@@ -420,6 +450,7 @@ main() {
       units: { running: $units_running[0], failed: $units_failed[0], timers: $units_timers[0] },
       listening: $listening[0],
       containers: $containers[0],
+      containers_collected: $containers_collected,
       images: $images[0]
     }' >"$TMP_DIR/host.json"
 

@@ -528,6 +528,210 @@ test_restricted_runtimeinputs_path() {
 run_test "main(): laeuft mit auf runtimeInputs-Binaries beschraenktem PATH (kein externes 'hostname' verfuegbar) -- HOST_NAME-Fallback nutzt 'uname -n', CONFIG_REV_CMD liefert config_rev" test_restricted_runtimeinputs_path
 
 # =============================================================================
+echo "== Integration: main() CONTAINERS=auto|docker|none (Host ganz ohne Container-Runtime, G12-Bug) =="
+# Regressionstest fuer den G12-Bug: ein Host ganz ohne Container-Runtime
+# (kein docker-Binary ueberhaupt) wertete ein fehlendes docker bisher
+# immer als Fehler (ok=false) -- der Normalzustand dort, keine Teilausfall-
+# Flagge. Wie test_restricted_runtimeinputs_path oben wird PATH bewusst NUR
+# aus expliziten Symlinks aufgebaut, OHNE Fallback auf das geerbte PATH --
+# sonst wuerde das echte, auf den Docker-Socket des Testhosts durchgereichte
+# "docker" gefunden (siehe Kommentar oben "docker"-Stub) und "kein
+# docker-Binary" waere gar nicht testbar.
+
+build_bindir_with_docker() {
+  local dir="$1" docker_stub="$2" bin real
+  mkdir -p "$dir"
+  for bin in mktemp date mv rm mkdir sort head tr wc printf uname cat dirname \
+             grep sed awk bash; do
+    real="$(command -v "$bin" 2>/dev/null)" || { not_ok "Testhost hat kein '$bin', Test kann nicht laufen"; return 1; }
+    ln -sf "$real" "$dir/$bin"
+  done
+  ln -sf "$(command -v jq)" "$dir/jq"
+  ln -sf "$(command -v git)" "$dir/git"
+  for bin in syft grype ss systemctl; do
+    ln -sf "$FIXTURES/fake-bin-no-docker/$bin" "$dir/$bin"
+  done
+  # Nur verlinken, wenn ein docker-Stub uebergeben wurde -- leer heisst
+  # bewusst KEIN docker auf PATH (simuliert einen Host ganz ohne
+  # Container-Runtime).
+  [ -n "$docker_stub" ] && ln -sf "$docker_stub" "$dir/docker"
+  return 0
+}
+
+run_with_bindir() {
+  local bin_dir="$1" out_dir="$2" containers="$3"
+  shift 3
+  CONTAINERS="$containers" \
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  HOST_NAME="test-host" \
+  PATH="$bin_dir" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+}
+
+test_containers_auto_no_docker() {
+  local out_dir bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-containers-auto-$$"
+  bin_dir="$TESTS_DIR/.tmp-bin-containers-auto-$$"
+  rm -rf "$out_dir" "$bin_dir"
+  build_bindir_with_docker "$bin_dir" "" || { rm -rf "$out_dir" "$bin_dir"; return; }
+
+  run_with_bindir "$bin_dir" "$out_dir" "auto"
+  rc=$?
+  local log ok_val="" errcount="" warncount="" warntext="" collected=""
+  log="$(cat "$out_dir.log" 2>/dev/null)"
+  if [ -d "$out_dir/latest" ]; then
+    ok_val="$(jq -r '.ok' "$out_dir/latest/status.json" 2>/dev/null)"
+    errcount="$(jq '.errors | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    warncount="$(jq '.warnings | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    warntext="$(jq -r '.warnings[0]' "$out_dir/latest/status.json" 2>/dev/null)"
+    collected="$(jq -r '.containers_collected' "$out_dir/latest/host.json" 2>/dev/null)"
+  fi
+  rm -rf "$out_dir" "$out_dir.log" "$bin_dir"
+
+  [ "$rc" -eq 0 ] || { not_ok "CONTAINERS=auto ohne docker-Binary sollte mit 0 enden, bekommen $rc (Log: $log)"; return; }
+  [ "$ok_val" = "true" ] || { not_ok "status.ok sollte trotz fehlendem docker 'true' bleiben, bekommen '$ok_val'"; return; }
+  [ "$errcount" = "0" ] || { not_ok "status.errors sollte leer bleiben, bekommen $errcount Eintraege"; return; }
+  [ "$warncount" -ge 1 ] 2>/dev/null || { not_ok "status.warnings sollte mind. 1 Eintrag haben"; return; }
+  case "$warntext" in
+    *containers*) ;;
+    *) not_ok "warnings[0] sollte 'containers' erwaehnen, bekommen '$warntext'"; return ;;
+  esac
+  [ "$collected" = "false" ] || { not_ok "host.json.containers_collected sollte 'false' sein, bekommen '$collected'"; return; }
+  ok
+}
+run_test "main(): CONTAINERS=auto + kein docker-Binary -> ok=true, Warnung statt Fehler, containers_collected=false" test_containers_auto_no_docker
+
+test_containers_docker_mode_no_docker() {
+  local out_dir bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-containers-docker-$$"
+  bin_dir="$TESTS_DIR/.tmp-bin-containers-docker-$$"
+  rm -rf "$out_dir" "$bin_dir"
+  build_bindir_with_docker "$bin_dir" "" || { rm -rf "$out_dir" "$bin_dir"; return; }
+
+  run_with_bindir "$bin_dir" "$out_dir" "docker"
+  rc=$?
+  local log ok_val="" errcount="" errtext="" collected=""
+  log="$(cat "$out_dir.log" 2>/dev/null)"
+  if [ -d "$out_dir/latest" ]; then
+    ok_val="$(jq -r '.ok' "$out_dir/latest/status.json" 2>/dev/null)"
+    errcount="$(jq '.errors | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    errtext="$(jq -r '.errors[0]' "$out_dir/latest/status.json" 2>/dev/null)"
+    collected="$(jq -r '.containers_collected' "$out_dir/latest/host.json" 2>/dev/null)"
+  fi
+  rm -rf "$out_dir" "$out_dir.log" "$bin_dir"
+
+  [ "$rc" -ne 0 ] || { not_ok "CONTAINERS=docker ohne docker-Binary sollte mit != 0 enden (Verhalten wie bisher)"; return; }
+  [ "$ok_val" = "false" ] || { not_ok "status.ok sollte 'false' sein, bekommen '$ok_val' (Log: $log)"; return; }
+  [ "$errcount" -ge 1 ] 2>/dev/null || { not_ok "status.errors sollte mind. 1 Eintrag haben"; return; }
+  case "$errtext" in
+    *docker*) ;;
+    *) not_ok "errors[0] sollte 'docker' erwaehnen, bekommen '$errtext'"; return ;;
+  esac
+  [ "$collected" = "false" ] || { not_ok "host.json.containers_collected sollte 'false' sein, bekommen '$collected'"; return; }
+  ok
+}
+run_test "main(): CONTAINERS=docker + kein docker-Binary -> ok=false, Fehler (Verhalten wie bisher)" test_containers_docker_mode_no_docker
+
+test_containers_auto_docker_info_fails() {
+  local out_dir bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-containers-infofail-$$"
+  bin_dir="$TESTS_DIR/.tmp-bin-containers-infofail-$$"
+  rm -rf "$out_dir" "$bin_dir"
+  # docker-Binary IST vorhanden, aber "docker info" schlaegt fehl (siehe
+  # fake-bin-syft-fails/docker) -- das bleibt unter CONTAINERS=auto
+  # weiterhin ein Fehler, nur das Fehlen des Binaries selbst wird zur
+  # Warnung herabgestuft.
+  build_bindir_with_docker "$bin_dir" "$FIXTURES/fake-bin-syft-fails/docker" || { rm -rf "$out_dir" "$bin_dir"; return; }
+
+  run_with_bindir "$bin_dir" "$out_dir" "auto"
+  rc=$?
+  local log ok_val="" errcount="" collected=""
+  log="$(cat "$out_dir.log" 2>/dev/null)"
+  if [ -d "$out_dir/latest" ]; then
+    ok_val="$(jq -r '.ok' "$out_dir/latest/status.json" 2>/dev/null)"
+    errcount="$(jq '.errors | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    collected="$(jq -r '.containers_collected' "$out_dir/latest/host.json" 2>/dev/null)"
+  fi
+  rm -rf "$out_dir" "$out_dir.log" "$bin_dir"
+
+  [ "$rc" -ne 0 ] || { not_ok "CONTAINERS=auto mit vorhandenem, aber nicht erreichbarem docker sollte mit != 0 enden"; return; }
+  [ "$ok_val" = "false" ] || { not_ok "status.ok sollte 'false' sein (erreichbares, aber kaputtes docker bleibt ein Fehler), bekommen '$ok_val' (Log: $log)"; return; }
+  [ "$errcount" -ge 1 ] 2>/dev/null || { not_ok "status.errors sollte mind. 1 Eintrag haben"; return; }
+  [ "$collected" = "false" ] || { not_ok "host.json.containers_collected sollte 'false' sein, bekommen '$collected'"; return; }
+  ok
+}
+run_test "main(): CONTAINERS=auto + docker vorhanden aber 'docker info' schlaegt fehl -> weiterhin ok=false (nur fehlendes Binary wird zur Warnung)" test_containers_auto_docker_info_fails
+
+test_containers_none_skips_silently() {
+  local out_dir jq_bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-containers-none-$$"
+  jq_bin_dir="$(dirname "$(command -v jq)")"
+  rm -rf "$out_dir"
+
+  CONTAINERS="none" \
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  HOST_NAME="test-host" \
+  PATH="$FIXTURES/fake-bin-ok:$jq_bin_dir:$PATH" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+  rc=$?
+  local log ok_val="" errcount="" warncount="" collected="" schema_ok=1
+  log="$(cat "$out_dir.log" 2>/dev/null)"
+  if [ -d "$out_dir/latest" ]; then
+    ok_val="$(jq -r '.ok' "$out_dir/latest/status.json" 2>/dev/null)"
+    errcount="$(jq '.errors | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    warncount="$(jq '.warnings | length' "$out_dir/latest/status.json" 2>/dev/null)"
+    collected="$(jq -r '.containers_collected' "$out_dir/latest/host.json" 2>/dev/null)"
+    validates "$out_dir/latest/host.json" "$HOST_SCHEMA_FILTER" || schema_ok=0
+  fi
+  rm -rf "$out_dir" "$out_dir.log"
+
+  [ "$rc" -eq 0 ] || { not_ok "CONTAINERS=none sollte mit 0 enden, bekommen $rc (Log: $log)"; return; }
+  [ "$ok_val" = "true" ] || { not_ok "status.ok sollte 'true' sein, bekommen '$ok_val'"; return; }
+  [ "$errcount" = "0" ] || { not_ok "status.errors sollte leer bleiben, bekommen $errcount Eintraege"; return; }
+  [ "$warncount" = "0" ] || { not_ok "status.warnings sollte bei CONTAINERS=none leer bleiben (kein Vermerk), bekommen $warncount Eintraege"; return; }
+  [ "$collected" = "false" ] || { not_ok "host.json.containers_collected sollte 'false' sein, bekommen '$collected'"; return; }
+  [ "$schema_ok" -eq 1 ] || { not_ok "host.json erfuellt mit CONTAINERS=none nicht mehr das Schema"; return; }
+  ok
+}
+run_test "main(): CONTAINERS=none ueberspringt Container-/Image-Inventar ohne Warnung, containers_collected=false" test_containers_none_skips_silently
+
+test_containers_invalid_value() {
+  local out_dir jq_bin_dir rc
+  out_dir="$TESTS_DIR/.tmp-run-containers-invalid-$$"
+  jq_bin_dir="$(dirname "$(command -v jq)")"
+  rm -rf "$out_dir"
+
+  CONTAINERS="bogus" \
+  OUTPUT_DIR="$out_dir" \
+  GRYPE_CACHE_DIR="$out_dir/.grype-cache" \
+  TOOL_MODE=native \
+  OS_RELEASE_FILE="$FIXTURES/os-release-flatcar" \
+  FLATCAR_RELEASE_FILE="$FIXTURES/flatcar-release" \
+  PATH="$FIXTURES/fake-bin-ok:$jq_bin_dir:$PATH" \
+    bash "$SCRIPT" >"$out_dir.log" 2>&1
+  rc=$?
+  local out_dir_exists=0
+  [ -e "$out_dir" ] && out_dir_exists=1
+  local log_mentions_containers=0
+  grep -q "CONTAINERS" "$out_dir.log" 2>/dev/null && log_mentions_containers=1
+  rm -rf "$out_dir" "$out_dir.log"
+
+  [ "$rc" -ne 0 ] || { not_ok "ungueltiges CONTAINERS sollte mit != 0 abbrechen"; return; }
+  [ "$out_dir_exists" -eq 0 ] || { not_ok "OUTPUT_DIR sollte beim Preflight-Abbruch gar nicht erst angelegt werden"; return; }
+  [ "$log_mentions_containers" -eq 1 ] || { not_ok "Fehlermeldung sollte den ungueltigen CONTAINERS-Wert benennen"; return; }
+  ok
+}
+run_test "main(): ungueltiger CONTAINERS-Wert bricht mit klarer Fehlermeldung VOR jedem Schreibzugriff ab" test_containers_invalid_value
+
+# =============================================================================
 echo "== Integration: main() Fehlerpfad (hart benoetigtes Werkzeug fehlt) =="
 
 test_errorpath_hard() {

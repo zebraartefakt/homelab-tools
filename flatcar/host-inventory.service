@@ -23,6 +23,11 @@ IOSchedulingClass=idle
 Environment=OUTPUT_DIR=/var/lib/host-inventory
 Environment=GRYPE_CACHE_DIR=/var/cache/grype
 Environment=TOOL_MODE=docker
+# media betreibt dauerhaft Container -- CONTAINERS=docker (statt des
+# Default "auto") haelt ein ploetzlich fehlendes/kaputtes docker weiterhin
+# als Fehler sichtbar, statt es wie auf einem genuin containerlosen Host
+# (CONTAINERS=auto) als Warnung durchzuwinken. Siehe README.md "Konfiguration".
+Environment=CONTAINERS=docker
 # Image-Pins per Digest (renovate.json im Repo haelt sie aktuell) --
 # NICHT nur per Tag, damit ein
 # geaenderter Tag nicht unbeobachtet eine andere SBOM-/Scan-Engine-Version
