@@ -56,7 +56,7 @@
 #
 # HOOK-VERTRAG, ERWEITERUNG: zusaetzlich zu "$1 = Unit" (unveraendert)
 # bekommt der Hook das Diagnosepaket der Unit (watchers/lib/diagnose.sh,
-# siehe README.md "Diagnosepaket") auf STDIN. Drei Eigenschaften sind dabei
+# siehe README.md "Diagnosepaket") auf STDIN. Vier Eigenschaften sind dabei
 # bewusst so gebaut:
 #   1. STDIN IST EINE DATEI, KEINE PIPE. Das Paket wird vorher in eine Datei
 #      unter STATE_DIR geschrieben und per "< datei" eingehaengt. Ein
@@ -126,6 +126,27 @@ DIAGNOSE_LIB="${DIAGNOSE_LIB:-$(dirname "${BASH_SOURCE[0]}")/lib/diagnose.sh}"
 export HOST_LABEL
 
 log() { echo "failed-units-watcher: $*" >&2; }
+
+# Zahlenoptionen EINMAL hier pruefen statt an jeder Verwendungsstelle: ein
+# versehentlich nicht-numerischer Wert (per "extraEnv" oder von Hand gesetzt)
+# wuerde sonst mitten im Melde-Pfad ein "integer expression expected"
+# ausloesen -- unter "set -e" (so laeuft das Skript im Nix-Paket, siehe
+# writeShellApplication) waere das das Ende des Laufs und damit genau der
+# ntfy-Meldung, die alle Vorsichtsmassnahmen hier schuetzen sollen. Lieber
+# mit dem Default weiterlaufen und den falschen Wert ins Journal schreiben.
+num_or_default() { # <name> <wert> <default>
+  case "$2" in
+    '' | *[!0-9]*)
+      log "$1='$2' ist keine Zahl -- nutze Default $3"
+      printf '%s' "$3"
+      ;;
+    *) printf '%s' "$2" ;;
+  esac
+}
+ALERT_HOOK_TIMEOUT_SECONDS="$(num_or_default ALERT_HOOK_TIMEOUT_SECONDS "$ALERT_HOOK_TIMEOUT_SECONDS" 20)"
+ALERT_HOOK_NOTE_MAX_BYTES="$(num_or_default ALERT_HOOK_NOTE_MAX_BYTES "$ALERT_HOOK_NOTE_MAX_BYTES" 2000)"
+DIAG_TIMEOUT_SECONDS="$(num_or_default DIAG_TIMEOUT_SECONDS "$DIAG_TIMEOUT_SECONDS" 15)"
+REMIND_AFTER_SECONDS="$(num_or_default REMIND_AFTER_SECONDS "$REMIND_AFTER_SECONDS" 86400)"
 
 state_file="$STATE_DIR/last-known-failed.txt"
 pending_file="$STATE_DIR/pending-failed.txt"

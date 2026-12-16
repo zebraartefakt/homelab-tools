@@ -586,6 +586,41 @@ HOOKEOF
 }
 run_test "gespraechiger Hook wird auf ALERT_HOOK_NOTE_MAX_BYTES gekuerzt (Anfang bleibt, Hinweis angehaengt)" test_chatty_hook_output_is_capped
 
+test_non_numeric_limit_falls_back_to_default() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  # Gespraechiger Hook + unsinniger Grenzwert, wie er per extraEnv/von Hand
+  # passieren kann. Ohne Pruefung der Option schlaegt der Byte-Vergleich
+  # stillschweigend fehl ("integer expression expected" in einer
+  # if-Bedingung, die errexit ignoriert) -- das Kuerzen fiele also
+  # unbemerkt AUS. Erwartet wird stattdessen der Default von 2000 Bytes.
+  cat > "$WORK/bin/chatty-hook" <<'HOOKEOF'
+#!/usr/bin/env bash
+echo "Job gestartet: 1234"
+head -c 50000 /dev/zero | tr '\0' 'y'
+echo
+HOOKEOF
+  chmod +x "$WORK/bin/chatty-hook"
+
+  WATCHER_BASH_FLAG="-e"
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/chatty-hook" \
+    ALERT_HOOK_NOTE_MAX_BYTES=zweitausend
+  WATCHER_BASH_FLAG=""
+  local count rc_local size log
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  size="$(wc -c < "$WORK/curl.body" 2>/dev/null | tr -d ' ')"
+  log="$(cat "$WORK/run.log" 2>/dev/null)"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "nicht-numerischer Wert darf den Lauf nicht scheitern lassen, bekommen RC=$rc_local"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte trotzdem genau 1x aufgerufen werden, bekommen $count"; return; }
+  [ "$size" -lt 5000 ] || { not_ok "Default-Grenze haette greifen muessen, Nachricht ist $size Bytes gross"; return; }
+  case "$log" in *"ist keine Zahl"*) ;; *) not_ok "der falsche Wert sollte im Journal vermerkt werden: $log"; return ;; esac
+  ok
+}
+run_test "nicht-numerischer Wert einer Zahlenoption faellt sichtbar auf den Default zurueck (Kuerzen greift weiter)" test_non_numeric_limit_falls_back_to_default
+
 test_missing_diagnose_lib_is_only_a_note() {
   new_work_dir
   setup_confirmable_unit foo.service INV1
