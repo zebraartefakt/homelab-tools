@@ -512,12 +512,12 @@ laufenden Host) ist deshalb bewusst eine eigene, spätere Etappe.
 
 ## Changelog
 
-Versionierung per Git-Tag (`v0.1.0` ... `v0.3.0`, siehe `git tag`), keine
+Versionierung per Git-Tag (`v0.1.0` ... `v0.4.0`, siehe `git tag`), keine
 separate Versionsdatei -- die Tag-Message selbst ist der Changelog-Eintrag
 (siehe z.B. `git show v0.1.2`). Diese Sektion sammelt den Eintrag für den
 nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
 
-### Unreleased
+### v0.4.0 (2026-12-16)
 
 - **Diagnosepaket für den Alert-Hook** (`watchers/lib/diagnose.sh`, neu) --
   Arbeitspakete 1+2 aus dem Entwurf „Alarme als Vorfälle statt als Dienste"
