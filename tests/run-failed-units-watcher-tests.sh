@@ -15,6 +15,14 @@ TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 SCRIPT="$REPO_DIR/watchers/failed-units-watcher.sh"
 
+# Das Diagnosepaket (watchers/lib/diagnose.sh) baut sein JSON per jq -- hier
+# wird der echte Pfad gegangen, nicht gestubbt, damit der Hook-Vertrag
+# ("Paket auf stdin") End-zu-Ende geprueft wird. Fuer diagnose.sh selbst gibt
+# es den eigenen Runner tests/run-diagnose-tests.sh.
+# shellcheck source=lib/ensure-jq.sh
+. "$TESTS_DIR/lib/ensure-jq.sh"
+ensure_jq
+
 PASS=0
 FAIL=0
 CURRENT_TEST=""
@@ -46,22 +54,73 @@ new_work_dir() {
   : > "$WORK/failed-units"
   : > "$WORK/invocations"
 
+  mkdir -p "$WORK/fixtures"
+
   cat > "$WORK/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
-case "$1" in
+cmd="${1:-}"
+shift || true
+case "$cmd" in
   --failed)
     cat "$FAILED_UNITS_FILE"
     ;;
   show)
-    unit="$2"
-    awk -v u="$unit" '$1==u{print $2}' "$INVOCATIONS_FILE"
+    # Zwei Aufrufformen: der Watcher fragt nur "-p InvocationID --value",
+    # watchers/lib/diagnose.sh dagegen einen ganzen Eigenschaftsblock bzw.
+    # "-p ExecStart... --value". Antworten kommen aus $FIXTURE_DIR, fehlende
+    # Fixture = leere Antwort (so verhaelt sich systemd bei unbekannten
+    # Eigenschaften auch).
+    unit="${1:-}"
+    shift || true
+    rest="$*"
+    case "$rest" in
+      *--value*)
+        case "$rest" in
+          *InvocationID*) awk -v u="$unit" '$1==u{print $2}' "$INVOCATIONS_FILE" ;;
+          *ExecStart*) cat "$FIXTURE_DIR/execstart-$unit" 2>/dev/null ;;
+        esac
+        ;;
+      *)
+        cat "$FIXTURE_DIR/props-$unit" 2>/dev/null
+        ;;
+    esac
+    ;;
+  cat)
+    cat "$FIXTURE_DIR/unitfile-${1:-}" 2>/dev/null
     ;;
   *)
     exit 1
     ;;
 esac
+exit 0
 EOF
   chmod +x "$WORK/bin/systemctl"
+
+  # journalctl-Stub: liefert das Journal des jeweiligen Laufs
+  # (_SYSTEMD_INVOCATION_ID=) bzw. der Unit (-u) aus $FIXTURE_DIR. Muss es
+  # geben, damit die Tests nie das echte journalctl eines Entwicklerhosts
+  # befragen.
+  cat > "$WORK/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+inv=""
+unit=""
+want_unit=0
+for a in "$@"; do
+  if [ "$want_unit" = 1 ]; then unit="$a"; want_unit=0; continue; fi
+  case "$a" in
+    _SYSTEMD_INVOCATION_ID=*) inv="${a#*=}" ;;
+    -u | --unit) want_unit=1 ;;
+    --unit=*) unit="${a#*=}" ;;
+  esac
+done
+if [ -n "$inv" ]; then
+  cat "$FIXTURE_DIR/journal-$inv" 2>/dev/null
+elif [ -n "$unit" ]; then
+  cat "$FIXTURE_DIR/journal-unit-$unit" 2>/dev/null
+fi
+exit 0
+EOF
+  chmod +x "$WORK/bin/journalctl"
 
   cat > "$WORK/bin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -84,9 +143,19 @@ cleanup_work_dir() { rm -rf "$WORK"; }
 # Aufrufer zusaetzlich per "$@" an NAME=wert-Paaren mitgibt (z.B.
 # REMIND_AFTER_SECONDS, ALERT_HOOK_CMD). Schreibt stdout+stderr nach
 # "$WORK/run.log" und setzt RC.
+#
+# WATCHER_BASH_FLAG="-e" laesst denselben Lauf unter "set -e" laufen -- genau
+# so startet das Skript im Nix-Paket, denn writeShellApplication stellt
+# "set -o errexit -o nounset -o pipefail" voran. Ein Codepfad, der nur unter
+# errexit abbricht (klassisch: eine Zuweisung aus einem Befehl, der
+# erwartbar != 0 liefert), waere auf G12 kaputt und in den normalen Tests
+# unsichtbar.
+WATCHER_BASH_FLAG=""
+
 run_watcher() {
   FAILED_UNITS_FILE="$WORK/failed-units" \
   INVOCATIONS_FILE="$WORK/invocations" \
+  FIXTURE_DIR="$WORK/fixtures" \
   CURL_COUNT_FILE="$WORK/curl.count" \
   CURL_BODY_FILE="$WORK/curl.body" \
   CURL_FAIL_FLAG="$WORK/curl.fail-flag" \
@@ -95,7 +164,7 @@ run_watcher() {
   NTFY_PASSWORD_FILE="$WORK/ntfy-password" \
   HOST_LABEL="testhost" \
   PATH="$WORK/bin:$PATH" \
-  env "$@" bash "$SCRIPT" >"$WORK/run.log" 2>&1
+  env "$@" bash ${WATCHER_BASH_FLAG:+"$WATCHER_BASH_FLAG"} "$SCRIPT" >"$WORK/run.log" 2>&1
   RC=$?
 }
 
@@ -345,6 +414,352 @@ EOF
 run_test "fehlschlagender Alert-Hook verhindert die ntfy-Meldung NICHT, Fehlschlag landet nur als Notiz" test_hook_failure_does_not_block_ntfy
 
 # =============================================================================
+echo "== Hook-Vertrag: Diagnosepaket auf stdin =="
+
+# Bringt <unit> in den Zustand "im letzten Lauf pending, jetzt bestaetigt" --
+# der naechste run_watcher meldet sie also.
+setup_confirmable_unit() { # <unit> <invocation-id>
+  printf '%s\n' "$1" > "$WORK/failed-units"
+  printf '%s %s\n' "$1" "$2" > "$WORK/invocations"
+  mkdir -p "$WORK/state"
+  printf '%s %s\n' "$1" "$2" > "$WORK/state/pending-failed.txt"
+  : > "$WORK/state/last-known-failed.txt"
+  cat > "$WORK/fixtures/props-$1" <<EOF
+Id=$1
+ActiveState=failed
+SubState=failed
+Type=oneshot
+Result=exit-code
+ExecMainStatus=1
+InvocationID=$2
+InactiveEnterTimestamp=Wed 2026-12-09 05:00:15 UTC
+EOF
+  printf '# /etc/systemd/system/%s\n[Service]\nExecStart=/usr/local/bin/run\n' "$1" \
+    > "$WORK/fixtures/unitfile-$1"
+  printf '%s: error: cannot open config: no such file or directory\n' "$1" \
+    > "$WORK/fixtures/journal-$2"
+}
+
+# Hook, der $1 und stdin protokolliert -- und festhaelt, ob stdin eine PIPE
+# oder eine DATEI ist (siehe Skript-Kopfkommentar "HOOK-VERTRAG", Punkt 1).
+write_recording_hook() { # <pfad>
+  cat > "$1" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$HOOK_ARG_FILE"
+if [ -p /dev/stdin ]; then
+  printf 'pipe\n' >> "$HOOK_STDIN_KIND_FILE"
+else
+  printf 'file\n' >> "$HOOK_STDIN_KIND_FILE"
+fi
+cat > "$HOOK_STDIN_FILE"
+echo "Triage-Job gestartet"
+EOF
+  chmod +x "$1"
+}
+
+test_hook_receives_package_on_stdin() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local arg kind unit state host norm count
+  arg="$(cat "$WORK/hook.arg" 2>/dev/null)"
+  kind="$(cat "$WORK/hook.stdin-kind" 2>/dev/null)"
+  unit="$(jq -r '.unit' "$WORK/hook.stdin" 2>/dev/null)"
+  state="$(jq -r '.state' "$WORK/hook.stdin" 2>/dev/null)"
+  host="$(jq -r '.host' "$WORK/hook.stdin" 2>/dev/null)"
+  norm="$(jq -r '.error_norm' "$WORK/hook.stdin" 2>/dev/null)"
+  count="$(curl_call_count)"
+  cleanup_work_dir
+
+  [ "$RC" -eq 0 ] || { not_ok "Erwarteter Exitcode 0, bekommen $RC"; return; }
+  [ "$arg" = "foo.service" ] || { not_ok "\$1 muss weiterhin die Unit sein, bekommen '$arg'"; return; }
+  [ "$kind" = "file" ] || { not_ok "stdin muss eine DATEI sein (keine Pipe -> kein SIGPIPE/Blockieren fuer Hooks, die stdin nicht lesen), bekommen '$kind'"; return; }
+  [ "$unit" = "foo.service" ] || { not_ok "Paket auf stdin sollte .unit=foo.service haben, bekommen '$unit'"; return; }
+  [ "$state" = "failed" ] || { not_ok "Paket auf stdin sollte .state=failed haben, bekommen '$state'"; return; }
+  [ "$host" = "testhost" ] || { not_ok "Paket auf stdin sollte .host=testhost (HOST_LABEL) haben, bekommen '$host'"; return; }
+  case "$norm" in *"cannot open config"*) ;; *) not_ok ".error_norm sollte die Dienst-Fehlerzeile enthalten, bekommen '$norm'"; return ;; esac
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte genau 1x aufgerufen werden, bekommen $count"; return; }
+  ok
+}
+run_test "Alert-Hook bekommt das Diagnosepaket auf stdin (als Datei, nicht als Pipe), \$1 bleibt die Unit" test_hook_receives_package_on_stdin
+
+test_hook_ignoring_stdin_neither_hangs_nor_fails() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  # Grosses Paket (Journal ueber der 8-KiB-Grenze), damit ein Hook, der
+  # stdin nicht liest, bei einer Pipe-Loesung garantiert aufgefallen waere.
+  {
+    printf 'foo: error: cannot open config\n'
+    head -c 12000 /dev/zero | tr '\0' 'x'
+    printf '\n'
+  } > "$WORK/fixtures/journal-INV1"
+  cat > "$WORK/bin/ignores-stdin-hook" <<'EOF'
+#!/usr/bin/env bash
+echo "ignoriere stdin bewusst"
+exit 0
+EOF
+  chmod +x "$WORK/bin/ignores-stdin-hook"
+
+  local start end
+  start="$(date +%s)"
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/ignores-stdin-hook" ALERT_HOOK_TIMEOUT_SECONDS=20
+  end="$(date +%s)"
+  local body count rc_local
+  body="$(cat "$WORK/curl.body" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "ein Hook, der stdin nicht liest, darf nicht scheitern, bekommen RC=$rc_local"; return; }
+  [ $((end - start)) -lt 10 ] || { not_ok "Lauf haette nicht blockieren duerfen, dauerte $((end - start))s"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte genau 1x aufgerufen werden, bekommen $count"; return; }
+  case "$body" in *"ignoriere stdin bewusst"*) ;; *) not_ok "Hook-Ausgabe sollte in der Nachricht stehen: $body"; return ;; esac
+  case "$body" in *"Hook fehlgeschlagen"*) not_ok "ein Hook, der stdin ignoriert, darf nicht als fehlgeschlagen gelten (SIGPIPE): $body"; return ;; esac
+  ok
+}
+run_test "Hook, der stdin gar nicht liest, haengt nicht und scheitert nicht (auch bei grossem Paket)" test_hook_ignoring_stdin_neither_hangs_nor_fails
+
+test_hanging_hook_is_cut_off() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  cat > "$WORK/bin/hanging-hook" <<'EOF'
+#!/usr/bin/env bash
+echo "beginne Arbeit"
+sleep 60
+echo "fertig"
+EOF
+  chmod +x "$WORK/bin/hanging-hook"
+
+  local start end
+  start="$(date +%s)"
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/hanging-hook" ALERT_HOOK_TIMEOUT_SECONDS=1
+  end="$(date +%s)"
+  local body count rc_local state
+  body="$(cat "$WORK/curl.body" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  state="$(cat "$WORK/state/last-known-failed.txt" 2>/dev/null)"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "ein haengender Hook darf den Lauf nicht scheitern lassen, bekommen RC=$rc_local"; return; }
+  [ $((end - start)) -lt 30 ] || { not_ok "der Hook haette nach ~1s abgebrochen werden muessen, der Lauf dauerte $((end - start))s"; return; }
+  [ "$count" -eq 1 ] || { not_ok "die ntfy-Meldung darf nie vom Hook abhaengen, erwartet 1 Push, bekommen $count"; return; }
+  case "$body" in *"Zeitlimit"*) ;; *) not_ok "Nachricht sollte das Hook-Zeitlimit als Notiz nennen: $body"; return ;; esac
+  case "$state" in "foo.service INV1 "*) ;; *) not_ok "State sollte trotz Hook-Abbruch aktualisiert werden, bekommen '$state'"; return ;; esac
+  ok
+}
+run_test "haengender Hook wird nach ALERT_HOOK_TIMEOUT_SECONDS abgebrochen, ntfy-Meldung geht trotzdem raus" test_hanging_hook_is_cut_off
+
+test_missing_diagnose_lib_is_only_a_note() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    DIAGNOSE_LIB="$WORK/gibt-es-nicht/diagnose.sh" \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local body count rc_local arg stdin_size
+  body="$(cat "$WORK/curl.body" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  arg="$(cat "$WORK/hook.arg" 2>/dev/null)"
+  stdin_size="$(wc -c < "$WORK/hook.stdin" 2>/dev/null | tr -d ' ')"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "fehlendes diagnose.sh darf den Lauf nicht scheitern lassen, bekommen RC=$rc_local"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte trotzdem genau 1x aufgerufen werden, bekommen $count"; return; }
+  [ "$arg" = "foo.service" ] || { not_ok "der Hook sollte weiterhin mit der Unit als \$1 aufgerufen werden, bekommen '$arg'"; return; }
+  [ "$stdin_size" = "0" ] || { not_ok "ohne Paket sollte der Hook leeres stdin bekommen, bekommen $stdin_size Bytes"; return; }
+  case "$body" in *"ohne Diagnosepaket"*) ok ;; *) not_ok "Nachricht sollte das fehlende Diagnosepaket als Notiz nennen: $body" ;; esac
+}
+run_test "nicht lesbares diagnose.sh wird zur Notizzeile -- Hook laeuft mit leerem stdin, ntfy-Meldung geht raus" test_missing_diagnose_lib_is_only_a_note
+
+# =============================================================================
+echo "== Hook-Vertrag: erholte Units (ALERT_HOOK_RECOVERY) =="
+
+# Zustand "foo.service war gemeldet, ist jetzt nicht mehr failed".
+setup_recovered_unit() { # <unit> <invocation-id>
+  : > "$WORK/failed-units"
+  printf '%s %s\n' "$1" "$2" > "$WORK/invocations"
+  mkdir -p "$WORK/state"
+  : > "$WORK/state/pending-failed.txt"
+  printf '%s %s %s\n' "$1" "$2" "$(date +%s)" > "$WORK/state/last-known-failed.txt"
+  cat > "$WORK/fixtures/props-$1" <<EOF
+Id=$1
+ActiveState=active
+SubState=exited
+Type=oneshot
+Result=success
+ExecMainStatus=0
+InvocationID=$2
+EOF
+  printf '# /etc/systemd/system/%s\n[Service]\nExecStart=/usr/local/bin/run\n' "$1" \
+    > "$WORK/fixtures/unitfile-$1"
+}
+
+test_recovery_hook_off_by_default() {
+  new_work_dir
+  setup_recovered_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local arg count rc_local
+  arg="$(cat "$WORK/hook.arg" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "Erwarteter Exitcode 0, bekommen $rc_local"; return; }
+  [ -z "$arg" ] || { not_ok "ohne ALERT_HOOK_RECOVERY darf fuer eine erholte Unit KEIN Hook laufen (sonst startet ein bestehender Hook einen Job fuer eine gesunde Unit), bekommen '$arg'"; return; }
+  [ "$count" -eq 0 ] || { not_ok "eine erholte Unit darf keine ntfy-Meldung ausloesen, bekommen $count"; return; }
+  ok
+}
+run_test "erholte Unit loest ohne ALERT_HOOK_RECOVERY keinen Hook-Aufruf aus (Default aus)" test_recovery_hook_off_by_default
+
+test_recovery_hook_on_sends_state_ok() {
+  new_work_dir
+  setup_recovered_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    ALERT_HOOK_RECOVERY=1 \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local arg state unit active count rc_local state_file_content
+  arg="$(cat "$WORK/hook.arg" 2>/dev/null)"
+  state="$(jq -r '.state' "$WORK/hook.stdin" 2>/dev/null)"
+  unit="$(jq -r '.unit' "$WORK/hook.stdin" 2>/dev/null)"
+  active="$(jq -r '.active_state' "$WORK/hook.stdin" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  state_file_content="$(cat "$WORK/state/last-known-failed.txt" 2>/dev/null)"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "Erwarteter Exitcode 0, bekommen $rc_local"; return; }
+  [ "$arg" = "foo.service" ] || { not_ok "Hook sollte genau einmal mit der Unit als \$1 laufen, bekommen '$arg'"; return; }
+  [ "$state" = "ok" ] || { not_ok "Paket der erholten Unit sollte .state=ok haben, bekommen '$state'"; return; }
+  [ "$unit" = "foo.service" ] || { not_ok "Paket sollte .unit=foo.service haben, bekommen '$unit'"; return; }
+  [ "$active" = "active" ] || { not_ok "Paket sollte den aktuellen Zustand mitgeben (.active_state=active), bekommen '$active'"; return; }
+  [ "$count" -eq 0 ] || { not_ok "ein ok-Aufruf darf KEINE ntfy-Meldung ausloesen, bekommen $count"; return; }
+  [ -z "$state_file_content" ] || { not_ok "die erholte Unit sollte aus last-known-failed.txt fallen, bekommen '$state_file_content'"; return; }
+  ok
+}
+run_test "mit ALERT_HOOK_RECOVERY=1 bekommt der Hook fuer die erholte Unit ein Paket mit state=ok -- ohne ntfy-Meldung" test_recovery_hook_on_sends_state_ok
+
+test_recovery_hook_ignores_never_notified_units() {
+  new_work_dir
+  : > "$WORK/failed-units"
+  printf 'bar.service INVB\n' > "$WORK/invocations"
+  mkdir -p "$WORK/state"
+  # bar.service war nur pending (nie gemeldet) -- fuer sie gibt es auch
+  # nichts als erledigt zu melden.
+  printf 'bar.service INVB\n' > "$WORK/state/pending-failed.txt"
+  : > "$WORK/state/last-known-failed.txt"
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    ALERT_HOOK_RECOVERY=1 \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local arg rc_local
+  arg="$(cat "$WORK/hook.arg" 2>/dev/null)"
+  rc_local="$RC"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "Erwarteter Exitcode 0, bekommen $rc_local"; return; }
+  [ -z "$arg" ] || { not_ok "fuer eine nie gemeldete (nur pending) Unit darf kein ok-Aufruf erfolgen, bekommen '$arg'"; return; }
+  ok
+}
+run_test "ok-Aufruf gibt es nur fuer zuvor GEMELDETE Units, nicht fuer blosse pending-Kandidaten" test_recovery_hook_ignores_never_notified_units
+
+# =============================================================================
+echo "== Lauf unter 'set -e' (Nix-Paket-Form) =="
+
+test_errexit_full_path() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  WATCHER_BASH_FLAG="-e"
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  WATCHER_BASH_FLAG=""
+  local count unit rc_local log
+  count="$(curl_call_count)"
+  unit="$(jq -r '.unit' "$WORK/hook.stdin" 2>/dev/null)"
+  rc_local="$RC"
+  log="$(cat "$WORK/run.log" 2>/dev/null)"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "unter 'set -e' bricht der Lauf ab (RC=$rc_local), Log: $log"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte auch unter 'set -e' genau 1x aufgerufen werden, bekommen $count"; return; }
+  [ "$unit" = "foo.service" ] || { not_ok "Diagnosepaket sollte auch unter 'set -e' beim Hook ankommen, bekommen '$unit'"; return; }
+  ok
+}
+run_test "voller Melde-Pfad (Diagnosepaket + Hook + ntfy) laeuft auch unter 'set -e' durch" test_errexit_full_path
+
+test_errexit_with_failing_hook_and_missing_package() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  cat > "$WORK/bin/failing-hook" <<'EOF'
+#!/usr/bin/env bash
+echo "boom" >&2
+exit 3
+EOF
+  chmod +x "$WORK/bin/failing-hook"
+
+  WATCHER_BASH_FLAG="-e"
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/failing-hook" \
+    DIAGNOSE_LIB="$WORK/gibt-es-nicht/diagnose.sh"
+  WATCHER_BASH_FLAG=""
+  local count rc_local body log
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  body="$(cat "$WORK/curl.body" 2>/dev/null)"
+  log="$(cat "$WORK/run.log" 2>/dev/null)"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "fehlschlagender Hook + fehlendes Paket duerfen auch unter 'set -e' nicht abbrechen (RC=$rc_local), Log: $log"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte trotzdem genau 1x aufgerufen werden, bekommen $count"; return; }
+  case "$body" in *"Hook fehlgeschlagen"*) ok ;; *) not_ok "Nachricht sollte den Hook-Fehlschlag als Notiz nennen: $body" ;; esac
+}
+run_test "fehlschlagender Hook und fehlendes Diagnosepaket brechen auch unter 'set -e' nicht ab" test_errexit_with_failing_hook_and_missing_package
+
+test_no_scratch_dirs_left_behind() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  write_recording_hook "$WORK/bin/recording-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/recording-hook" \
+    HOOK_ARG_FILE="$WORK/hook.arg" \
+    HOOK_STDIN_FILE="$WORK/hook.stdin" \
+    HOOK_STDIN_KIND_FILE="$WORK/hook.stdin-kind"
+  local leftovers rc_local
+  leftovers="$(find "$WORK/state" -maxdepth 1 -name '.diag-*' 2>/dev/null)"
+  rc_local="$RC"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "Erwarteter Exitcode 0, bekommen $rc_local"; return; }
+  [ -z "$leftovers" ] || { not_ok "Scratch-Verzeichnis des Diagnosepakets sollte am Laufende weg sein, gefunden: $leftovers"; return; }
+  ok
+}
+run_test "Scratch-Verzeichnis fuer Diagnosepakete wird am Laufende aufgeraeumt (EXIT-Trap)" test_no_scratch_dirs_left_behind
+
+# =============================================================================
 echo "== Mehrere Units gleichzeitig =="
 
 test_mixed_pending_and_confirmed_units() {
@@ -372,6 +787,35 @@ test_mixed_pending_and_confirmed_units() {
   ok
 }
 run_test "eine bestaetigte und eine ganz neue Unit im selben Lauf werden unabhaengig behandelt" test_mixed_pending_and_confirmed_units
+
+# =============================================================================
+echo "== Nix-Paket/-Modul: Verdrahtung des Diagnosepakets =="
+# Statische Pruefungen (kein Nix noetig, vgl. den CONFIG_REV_CMD-Quoting-Test
+# in tests/run-tests.sh): im Store liegt der Watcher als EINZELNE Datei, neben
+# der es kein lib/ gibt -- vergisst das Paket DIAGNOSE_LIB, faellt das sonst
+# erst im nixosTest (braucht KVM) oder im Betrieb auf G12 auf.
+
+test_package_wires_diagnose_lib() {
+  local pkg="$REPO_DIR/nix/failed-units-watcher-package.nix"
+  grep -q 'watchers/lib/diagnose.sh' "$pkg" || { not_ok "Paket sollte watchers/lib/diagnose.sh mit in den Store legen"; return; }
+  grep -q 'DIAGNOSE_LIB' "$pkg" || { not_ok "Paket sollte DIAGNOSE_LIB auf den Store-Pfad von diagnose.sh setzen"; return; }
+  grep -q '^    jq$' "$pkg" || { not_ok "jq fehlt in runtimeInputs -- ohne jq gibt es kein Diagnosepaket"; return; }
+  grep -q '^    gnused$' "$pkg" || { not_ok "gnused fehlt in runtimeInputs (Schwaerzen/Normalisieren per sed)"; return; }
+  grep -q '^    gnugrep$' "$pkg" || { not_ok "gnugrep fehlt in runtimeInputs (Auswahl der Fehlerzeile per grep)"; return; }
+  grep -q '^    bash$' "$pkg" || { not_ok "bash fehlt in runtimeInputs -- diagnose.sh wird als eigener Prozess gestartet"; return; }
+  ok
+}
+run_test "nix/failed-units-watcher-package.nix verdrahtet diagnose.sh (DIAGNOSE_LIB) und dessen Werkzeuge" test_package_wires_diagnose_lib
+
+test_module_exposes_new_env() {
+  local mod="$REPO_DIR/nix/failed-units-watcher-module.nix"
+  local v
+  for v in ALERT_HOOK_TIMEOUT_SECONDS ALERT_HOOK_RECOVERY DIAG_TIMEOUT_SECONDS CONFIG_REV_CMD; do
+    grep -q "$v" "$mod" || { not_ok "$v wird vom Skript gelesen, aber vom Nix-Modul nicht gesetzt"; return; }
+  done
+  ok
+}
+run_test "nixosModules.failed-units-watcher setzt die neuen Umgebungsvariablen des Skripts" test_module_exposes_new_env
 
 # =============================================================================
 echo "== Pflicht-Konfiguration =="

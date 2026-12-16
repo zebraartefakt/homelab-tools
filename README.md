@@ -10,7 +10,7 @@ gepflegt zu werden.
 | Baustein | Skript | NixOS | Flatcar |
 |---|---|---|---|
 | Host-Inventar | `inventory/host-inventory.sh` | `nixosModules.host-inventory` | `flatcar/host-inventory.{service,timer}` (Vendor-Checkout) |
-| failed-units-watcher | `watchers/failed-units-watcher.sh` | `nixosModules.failed-units-watcher` | noch nicht angebunden -- siehe "Media (Flatcar): spaetere Anbindung" unten |
+| failed-units-watcher | `watchers/failed-units-watcher.sh` (+ `watchers/lib/diagnose.sh`) | `nixosModules.failed-units-watcher` | noch nicht angebunden -- siehe "Media (Flatcar): spaetere Anbindung" unten |
 
 ## Baustein: Host-Inventar
 
@@ -220,22 +220,27 @@ aktuell gehalten). Details/Pfadanpassung siehe Kommentare in den Unit-Dateien.
 
 Das Top-Level-`run-tests.sh` ist ein dünner Wrapper, der jeden
 `tests/run-*tests.sh`-Runner ausführt (aktuell `tests/run-tests.sh` für
-Host-Inventar, `tests/run-failed-units-watcher-tests.sh` für
-failed-units-watcher, siehe dortiger Abschnitt "Tests") und nur grün ist,
-wenn JEDER einzelne Runner grün war.
+Host-Inventar, `tests/run-failed-units-watcher-tests.sh` und
+`tests/run-diagnose-tests.sh` für failed-units-watcher bzw. dessen
+Diagnosepaket, siehe dortiger Abschnitt "Tests") und nur grün ist, wenn
+JEDER einzelne Runner grün war.
 
-Host-Inventar-Tests laufen komplett ohne Netz/Docker (syft/grype/ss/
-systemctl werden durch Fixtures/Stubs in `tests/fixtures/` ersetzt) --
-Ausnahme: fehlt lokal ein natives `jq`, wird einmalig ein statisches `jq`
-aus dem offiziellen `jq`-Docker-Image nach `tests/.bin/` extrahiert
-(gitignored). Siehe `tests/run-tests.sh` für Deckung (Schema-Validierung,
-Nix-Store-Pfad-Parsing, grype→vulns.json-Zusammenfassung, Erfolgs-/
-Fehlerpfade).
+Alle Tests laufen komplett ohne Netz/Docker (syft/grype/ss/systemctl/
+journalctl/curl werden durch Fixtures/Stubs in `tests/fixtures/` bzw. je
+Testfall erzeugte Stub-Skripte ersetzt) -- Ausnahme: fehlt lokal ein natives
+`jq`, wird einmalig ein statisches `jq` aus dem offiziellen `jq`-Docker-Image
+nach `tests/.bin/` extrahiert (gitignored, gemeinsame Hilfsfunktion in
+`tests/lib/ensure-jq.sh`). Siehe `tests/run-tests.sh` für die Deckung des
+Inventar-Skripts (Schema-Validierung, Nix-Store-Pfad-Parsing,
+grype→vulns.json-Zusammenfassung, Erfolgs-/Fehlerpfade).
 
 `nix flake check` (auf einem Host mit Nix, z.B. G12) baut beide Pakete,
 prüft beide NixOS-Module (inkl. nixosTest für failed-units-watcher, siehe
 dortiger Abschnitt "Tests") und lässt `writeShellApplication` automatisch
-`shellcheck` über beide Skripte laufen.
+`shellcheck` über beide Skripte laufen (`watchers/lib/diagnose.sh` liegt als
+reine Datei im Store, siehe Kommentar in
+`nix/failed-units-watcher-package.nix` -- für sie ist `shellcheck` manuell
+aufzurufen).
 
 ## Baustein: failed-units-watcher
 
@@ -264,7 +269,117 @@ einen claude-runner-Triage-Job anzustoßen) -- dessen Ausgabe landet als
 Notiz in der ntfy-Nachricht, ein Fehlschlag verhindert die Meldung selbst
 nie. Ohne Hook (z.B. auf `llm`) entfällt dieser Abschnitt komplett. Der
 eigentliche Hook (Runner-URL/Token/Health-Check) ist bewusst NICHT Teil
-dieses Repos, siehe CLAUDE.md "Hostneutral bleiben".
+dieses Repos, siehe CLAUDE.md "Hostneutral bleiben". Zusätzlich bekommt der
+Hook das **Diagnosepaket** der Unit auf stdin, siehe nächster Abschnitt.
+
+### Diagnosepaket (Hook-Vertrag)
+
+`watchers/lib/diagnose.sh` sammelt für eine bestätigte Unit ein
+maschinenlesbares Paket ein -- Zustand, Fehlerzeile, Journal-Ausschnitt,
+Unit-Datei -- und übergibt es dem Alert-Hook auf **stdin**; `$1` bleibt
+unverändert die Unit. Damit kann der Empfänger (bei uns: der claude-runner)
+einen *Vorfall* wiedererkennen, statt pro Fehlschlag blind einen neuen Job zu
+starten. Das Skript setzt ausschließlich **lesende** Befehle ab (`systemctl
+show`, `systemctl cat`, `journalctl`, optional `CONFIG_REV_CMD`).
+
+```jsonc
+{
+  "schema": 1,
+  "state": "failed",                       // "failed" | "ok" (erholte Unit)
+  "host": "g12",                           // HOST_LABEL
+  "unit": "wordpress-core-autoupdate.service",
+  "unit_type": "oneshot",                  // systemd Type=
+  "active_state": "failed",
+  "sub_state": "failed",
+  "invocation_id": "3f2a…",
+  "failed_since": "2026-12-09T05:00:15Z",  // InactiveEnterTimestamp, ISO-8601-Z
+  "result": "exit-code",
+  "exec_main_status": 1,                   // Zahl oder null
+  "config_rev": "ee9108f",                 // aus CONFIG_REV_CMD, ggf. ""
+  "unit_rev": "a91c3d7e4b20",              // s.u., ggf. ""
+  "error_norm": "wp core update: major.minor sprung 7.1 -> 7.2, abbruch per design | result=exit-code status=1",
+  "status_text": "Id=…\nActiveState=failed\n…",  // systemctl-show-Auszug, max. 4 KiB
+  "journal_tail": "…",                     // letzte 60 Zeilen, max. 8 KiB (Ende behalten)
+  "unit_file": "…",                        // systemctl cat, max. 4 KiB (Anfang behalten)
+  "truncated": false                       // true, wenn eines der Felder gekürzt wurde
+}
+```
+
+Alle Felder sind **immer** vorhanden (leerer String bzw. `null`, wenn ein
+Schritt nichts liefert) -- Empfänger dürfen sich auf die Feldnamen verlassen.
+Bei `"state": "ok"` entfallen inhaltlich `journal_tail`, `unit_file` und
+`error_norm` (leer): für eine wieder gesunde Unit braucht der Empfänger nur
+den Zustand.
+
+**`error_norm` -- der Fingerabdruck-Teil.** Bewusst *nicht* einfach die letzte
+Journalzeile: die stammt fast immer von systemd selbst (`Failed with result
+'exit-code'`, `Main process exited, …`) und ist für jeden Fehlschlag jeder
+Unit identisch -- ein Fingerabdruck darüber würde verschiedene Probleme
+derselben Unit als denselben Vorfall ausweisen und genau den Job
+unterdrücken, der die neue Ursache finden sollte. Stattdessen: nur Zeilen aus
+dem **letzten Lauf** (`journalctl _SYSTEMD_INVOCATION_ID=…`), systemd-Standard-
+zeilen raus, von den verbleibenden Zeilen des Dienstes die letzte mit
+Fehlercharakter, plus `result` und Exit-Code. Findet sich keine solche Zeile
+(oder ist die `InvocationID` unbekannt), bleibt `error_norm` **leer** -- das
+ist kein Fehler, sondern das vereinbarte Zeichen für "unklar, im Zweifel
+einen Job starten".
+
+Normalisiert wird alles, was sich bei *gleicher* Ursache von Lauf zu Lauf
+ändert: Kleinschreibung, Zeitstempel (entfernt), PIDs → `<pid>`, Hex/Hashes ab
+8 Zeichen → `<hash>`, Laufzeiten → `<dur>`, Größen → `<size>`, Prozentwerte →
+`<pct>`, `/nix/store/…` → `<store>`, Mehrfach-Leerraum zusammengezogen, auf
+400 Bytes begrenzt. **Versionsnummern bleiben bewusst stehen** (Abweichung
+vom ersten Entwurf, der `<VER>` vorsah): „major.minor sprung 7.1 -> 7.2" und
+„… 7.2 -> 7.3" sind verschiedene Vorfälle -- als `<VER> -> <VER>` wären sie
+ununterscheidbar und der zweite Sprung bliebe als „schon bekannt" unbemerkt.
+
+**`unit_rev` -- „wurde an diesem Dienst etwas geändert?"** 12 Hexzeichen
+(sha256) über die *wirksame* Unit-Definition (`systemctl cat`, inkl.
+Drop-ins) samt der `ExecStart*`-Pfade und -- für Hosts wie `media` (Flatcar),
+wo das Skript am selben Pfad liegen bleibt und sich nur sein Inhalt ändert --
+samt des **Inhalts** dieser Skripte (bis `DIAG_EXEC_HASH_MAX_BYTES`, Default
+1 MiB). Die Laufzeitfelder der `ExecStart`-Eigenschaft (`pid=`, `status=`,
+`start_time=`) fließen nicht ein, sonst änderte sich der Hash bei jedem Lauf.
+`config_rev` allein taugt dafür nicht: sie ist die Revision des *ganzen*
+Repos und ändert sich auch bei einem reinen Doku-Commit.
+
+**Secrets:** `journal_tail`, `unit_file` und `status_text` werden
+namensbasiert geschwärzt (`*key*`/`*token*`/`*password*`/`*secret*`/… in
+Shell-Zuweisungen und JSON-Feldern, PEM-Blöcke, age-Keys, Basic-Auth-URLs) --
+grobes Text-Matching wie `src/redact.js` im claude-runner, keine beweisbar
+vollständige Sperre. **Geschwärzt wird vor dem Kürzen**: andersherum könnte
+der Schnitt mitten in einen Wert fallen und dessen Namensmuster abtrennen,
+der Rest des Wertes stünde dann im Klartext im Paket.
+
+**Drei Eigenschaften, die bestehende Hooks schützen:**
+
+1. **stdin ist eine Datei, keine Pipe.** Das Paket wird vorher unter
+   `stateDir` abgelegt und per `< datei` eingehängt. Ein Hook, der stdin gar
+   nicht liest (alle heutigen Hooks), merkt davon nichts -- er kann weder
+   blockieren noch an `SIGPIPE` scheitern.
+2. **Eigene Zeitlimits** für das Einsammeln (`diagnosticsTimeoutSeconds`,
+   Default 15 s) und für den Hook selbst (`alertHookTimeoutSeconds`, Default
+   20 s). Die erste ntfy-Meldung hängt nie daran, dass ein Hook zurückkommt.
+3. **Jeder Fehler wird zur Notizzeile:** fehlendes `jq`, nicht lesbares
+   `diagnose.sh`, Exit≠0, Zeitlimit -- alles landet als Text in der
+   ntfy-Nachricht, die Meldung selbst geht trotzdem raus. Ohne Paket wird der
+   Hook weiterhin aufgerufen, dann mit leerem stdin.
+
+**Erholte Units (`alertHookRecovery`, Default aus):** war eine Unit gemeldet
+und ist sie im nächsten Lauf nicht mehr failed, kann der Hook ein Paket mit
+`"state": "ok"` bekommen, damit der Empfänger den Vorfall als erledigt
+verbucht. Nur auf ausdrücklichen Wunsch des Hosts: ein Hook, der stdin nicht
+liest, sieht in beiden Fällen nur `<cmd> <unit>` und würde für eine *gesunde*
+Unit einen Triage-Job starten. Diese ok-Aufrufe landen nur im Journal, nie in
+einer ntfy-Nachricht (eine erholte Unit ist kein Alarm), und sind
+„mindestens einmal": schlägt der ntfy-Push im selben Lauf fehl, bleibt der
+State unverändert und der nächste Lauf ruft erneut auf -- der Empfänger muss
+sie idempotent behandeln.
+
+Konfigurierbar per Umgebungsvariable (im NixOS-Modul über `extraEnv`):
+`DIAG_JOURNAL_LINES` (60), `DIAG_JOURNAL_MAX_BYTES` (8192),
+`DIAG_UNIT_FILE_MAX_BYTES` (4096), `DIAG_STATUS_MAX_BYTES` (4096),
+`DIAG_ERROR_NORM_MAX_BYTES` (400), `DIAG_EXEC_HASH_MAX_BYTES` (1048576).
 
 ### NixOS (Flake-Input)
 
@@ -315,19 +430,38 @@ services.failed-units-watcher = {
 Optionen: `enable`, `package`, `schedule` (OnCalendar-Liste, Default alle 5
 Minuten), `stateDir`, `reminderAfterSeconds` (Default 24h), `hostLabel`
 (Default `config.networking.hostName`), `ntfy.{url,user,topic,passwordFile}`,
-`alertHookCommand` (optional), `networkDependencies`, `extraEnv`.
+`alertHookCommand` (optional), `alertHookTimeoutSeconds` (Default 20),
+`alertHookRecovery` (Default `false`), `diagnosticsTimeoutSeconds` (Default
+15), `configRevCommand` (optional), `networkDependencies`, `extraEnv`.
 
 ### Tests
 
-`tests/run-failed-units-watcher-tests.sh` (Teil von `./run-tests.sh`, siehe
-oben) deckt die Erkennungslogik ohne Netz/systemd ab -- `systemctl`/`curl`
-werden je Testfall durch kleine Stub-Skripte ersetzt (Zwei-Läufe-
-Bestätigung, Reminder, ntfy-Fehlschlag, Alert-Hook Erfolg/Fehlschlag,
-mehrere Units gleichzeitig). `nix flake check` baut zusätzlich einen
-`nixosTest` (`failed-units-watcher-nixos-test`), der die Nix-Modul-
-Verdrahtung selbst prüft (Optionen -> Service/Timer/StateDirectory/
-Environment, StateDirectory-Inhalt nach echtem `systemctl start`) -- braucht
-KVM (auf G12 vorhanden, siehe `system-features` in `/etc/nix/nix.conf`).
+`tests/run-failed-units-watcher-tests.sh` und `tests/run-diagnose-tests.sh`
+(beide Teil von `./run-tests.sh`, siehe oben) decken Erkennungslogik und
+Diagnosepaket ohne Netz/systemd ab -- `systemctl`, `journalctl` und `curl`
+werden je Testfall durch kleine Stub-Skripte ersetzt, die ihre Antworten aus
+Fixture-Dateien lesen:
+
+- Watcher: Zwei-Läufe-Bestätigung, Reminder, ntfy-Fehlschlag, Alert-Hook
+  Erfolg/Fehlschlag, Paket auf stdin (als Datei, nicht als Pipe), Hook ohne
+  stdin-Leser, hängender Hook (Zeitlimit), fehlendes `diagnose.sh`, erholte
+  Units mit/ohne `alertHookRecovery`, mehrere Units gleichzeitig, Aufräumen
+  des Scratch-Verzeichnisses -- und derselbe Pfad noch einmal unter `set -e`
+  (so läuft das Skript im Nix-Paket, siehe `writeShellApplication`).
+- Diagnosepaket: Normalisierung (gleiche Ursache mit anderen Zeiten/PIDs →
+  gleiches `error_norm`, verschiedene Ursachen → verschiedenes,
+  Versionsnummern bleiben unterscheidbar), Auswahl der Fehlerzeile,
+  Schwärzen, Kürzungsgrenzen inkl. „schwärzen vor kürzen", `state=ok`,
+  `unit_rev` (stabil / folgt Unit-Datei und ExecStart-Skriptinhalt /
+  ignoriert Laufzeitfelder), „nur lesende Befehle".
+
+`nix flake check` baut zusätzlich einen `nixosTest`
+(`failed-units-watcher-nixos-test`), der die Nix-Modul-Verdrahtung selbst
+prüft (Optionen -> Service/Timer/StateDirectory/Environment,
+StateDirectory-Inhalt nach echtem `systemctl start`) und als einziger Ort das
+Zusammenspiel von Paket und Diagnosepaket im Store (`DIAGNOSE_LIB`, `jq`/
+`sed`/`grep` auf dem `runtimeInputs`-PATH, echtes `journalctl`) -- braucht KVM
+(auf G12 vorhanden, siehe `system-features` in `/etc/nix/nix.conf`).
 
 ### Media (Flatcar): spätere Anbindung
 
@@ -355,6 +489,13 @@ beachten, bevor das wirklich 1:1 austauschbar ist:
    (Queueing/Busy-Verhalten, siehe Skriptkopf dort) müsste als eigenes,
    ausführbares Hook-Skript hinter `ALERT_HOOK_CMD` gestellt werden, statt
    wie bisher direkt im Watcher-Skript zu stehen.
+4. **Zweite Datei im Vendor-Checkout:** das Diagnosepaket lebt in
+   `watchers/lib/diagnose.sh` und wird per Default „neben dem Skript" unter
+   `lib/` gesucht -- ein Vendor-Checkout muss also beide Dateien mitbringen
+   (oder `DIAGNOSE_LIB` explizit setzen). Zur Laufzeit braucht es dafür `jq`
+   (auf `media` ohnehin vorhanden, siehe Host-Inventar). Fehlt die Datei oder
+   `jq`, läuft der Watcher weiter wie bisher -- der Hook bekommt dann leeres
+   stdin und die ntfy-Nachricht eine Notizzeile.
 
 Keiner dieser Punkte ist ein Blocker, aber keiner davon ist "nur
 austauschen" -- die eigentliche Anbindung (inkl. State-Migration auf dem
@@ -366,6 +507,44 @@ Versionierung per Git-Tag (`v0.1.0` ... `v0.3.0`, siehe `git tag`), keine
 separate Versionsdatei -- die Tag-Message selbst ist der Changelog-Eintrag
 (siehe z.B. `git show v0.1.2`). Diese Sektion sammelt den Eintrag für den
 nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
+
+### Unreleased
+
+- **Diagnosepaket für den Alert-Hook** (`watchers/lib/diagnose.sh`, neu) --
+  Arbeitspakete 1+2 aus dem Entwurf „Alarme als Vorfälle statt als Dienste"
+  (`mediaserver-stacks` `docs/alarm-vorfaelle.md`). Der Alert-Hook bekommt je
+  bestätigter Unit ein JSON-Paket auf **stdin** (`$1` bleibt die Unit):
+  Zustand, `result`/Exit-Code, normalisierte Fehlerzeile (`error_norm`),
+  Journal-Ausschnitt (8 KiB), Unit-Datei (4 KiB), `config_rev` und neu
+  `unit_rev` -- damit lässt sich ein *Vorfall* wiedererkennen, statt pro
+  Fehlschlag blind einen Job zu starten (Anlass: sechs identische Jobs an
+  drei Tagen für denselben absichtlichen WordPress-Fehlschlag). Details und
+  Feldliste siehe „Diagnosepaket (Hook-Vertrag)" oben.
+
+  **Für bestehende Hooks ändert sich nichts, was sie anfassen müssten:** stdin
+  ist eine Datei (keine Pipe → kein Blockieren, kein `SIGPIPE`), `$1` ist
+  unverändert die Unit, und jeder Fehler des neuen Teils (fehlendes `jq`,
+  fehlendes `diagnose.sh`, Hook-Zeitlimit) wird zur Notizzeile in der
+  ntfy-Nachricht statt zum Abbruch. Zwei bewusst *per Default ausgeschaltete*
+  bzw. begrenzende Neuerungen: `alertHookRecovery` (Hook-Aufruf mit
+  `"state": "ok"` für wieder erholte Units -- aus, weil ein Hook, der stdin
+  nicht liest, sonst einen Job für eine gesunde Unit startete) und
+  `alertHookTimeoutSeconds` (Default 20 s; ein hängender Hook wird jetzt
+  abgebrochen, statt die ntfy-Meldung aufzuhalten).
+
+  Abweichung vom Entwurf: Versionsnummern werden in `error_norm` **nicht**
+  durch `<VER>` ersetzt -- sonst wären „7.1 -> 7.2" und „7.2 -> 7.3"
+  derselbe Vorfall und der zweite Major-Sprung bliebe als „schon bekannt"
+  unbemerkt. Ebenfalls neu gegenüber dem Entwurf: `unit_rev`, weil
+  `config_rev` sich auch bei reinen Doku-Commits ändert und deshalb nicht
+  beantwortet, ob am Dienst selbst etwas geändert wurde.
+
+  Neue Modul-Optionen: `alertHookTimeoutSeconds`, `alertHookRecovery`,
+  `diagnosticsTimeoutSeconds`, `configRevCommand`. Neue Laufzeit-Abhängigkeit
+  des Pakets: `jq` (plus `sed`/`grep`/`bash` in `runtimeInputs`). Noch NICHT
+  geändert: `vps-nixos`, `mediaserver-stacks` -- das Auswerten des Pakets
+  (Fingerabdruck, Vorfallszustand, Katalog) ist Sache des Runners und folgt in
+  einer eigenen Etappe.
 
 ### v0.3.0
 

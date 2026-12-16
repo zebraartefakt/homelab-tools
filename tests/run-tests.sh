@@ -38,21 +38,10 @@ run_test() {
 }
 
 # Ein natives jq fuer diese Sandbox sicherstellen (nicht Teil des Skripts
-# selbst -- das verlangt echtes jq auf PATH, siehe REQUIRED_BINS).
-ensure_jq() {
-  if command -v jq >/dev/null 2>&1; then return; fi
-  mkdir -p "$TESTS_DIR/.bin"
-  if [ ! -x "$TESTS_DIR/.bin/jq" ]; then
-    echo "bootstrap: kein natives jq gefunden, extrahiere aus ghcr.io/jqlang/jq:latest nach tests/.bin/ ..." >&2
-    local cid
-    cid="$(docker create ghcr.io/jqlang/jq:latest)"
-    docker cp "$cid:/jq" "$TESTS_DIR/.bin/jq" >/dev/null 2>&1 \
-      || docker cp "$cid:/usr/bin/jq" "$TESTS_DIR/.bin/jq" >/dev/null
-    docker rm "$cid" >/dev/null
-    chmod +x "$TESTS_DIR/.bin/jq"
-  fi
-  export PATH="$TESTS_DIR/.bin:$PATH"
-}
+# selbst -- das verlangt echtes jq auf PATH, siehe REQUIRED_BINS). Geteilt
+# mit den anderen Test-Runnern, siehe tests/lib/ensure-jq.sh.
+# shellcheck source=lib/ensure-jq.sh
+. "$TESTS_DIR/lib/ensure-jq.sh"
 ensure_jq
 
 # Die Fixture-Stub-Verzeichnisse unten (fake-bin-*) enthalten auch einen

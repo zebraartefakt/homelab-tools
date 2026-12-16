@@ -53,6 +53,42 @@
 # wird je bestaetigter Unit als "<ALERT_HOOK_CMD> <unit>" aufgerufen; sein
 # stdout+stderr landet als Notiz in der Nachricht, ein Fehlschlag (Exit!=0)
 # verhindert die ntfy-Meldung selbst NIE.
+#
+# HOOK-VERTRAG, ERWEITERUNG: zusaetzlich zu "$1 = Unit" (unveraendert)
+# bekommt der Hook das Diagnosepaket der Unit (watchers/lib/diagnose.sh,
+# siehe README.md "Diagnosepaket") auf STDIN. Drei Eigenschaften sind dabei
+# bewusst so gebaut:
+#   1. STDIN IST EINE DATEI, KEINE PIPE. Das Paket wird vorher in eine Datei
+#      unter STATE_DIR geschrieben und per "< datei" eingehaengt. Ein
+#      bestehender Hook, der stdin gar nicht liest (alle heutigen Hooks),
+#      merkt davon nichts: niemand schreibt in eine Pipe, die er nicht
+#      liest, also kann er weder blockieren noch beim Beenden SIGPIPE
+#      ausloesen. Mit "echo paket | hook" waere genau das moeglich gewesen.
+#   2. EIGENES ZEITLIMIT. Sowohl das Einsammeln des Diagnosepakets
+#      (DIAG_TIMEOUT_SECONDS) als auch der Hook selbst
+#      (ALERT_HOOK_TIMEOUT_SECONDS) laufen unter "timeout". Die erste
+#      ntfy-Meldung darf nie davon abhaengen, dass ein Hook (z.B. ein
+#      nicht erreichbarer Runner, der in einen TCP-Timeout laeuft)
+#      zurueckkommt -- ein haengender Hook wird abgebrochen und sein
+#      Zeitlimit zur Notizzeile.
+#   3. JEDER FEHLER WIRD ZUR NOTIZZEILE, NIE ZUM ABBRUCH: fehlendes jq,
+#      nicht lesbares diagnose.sh, Exit!=0, Zeitlimit -- alles landet als
+#      Text in der ntfy-Nachricht, die Meldung selbst geht trotzdem raus.
+#
+# ERHOLTE UNITS (ALERT_HOOK_RECOVERY, Default AUS): war eine Unit gemeldet
+# und ist sie im naechsten Lauf nicht mehr failed, kann der Hook mit einem
+# Paket aufgerufen werden, dessen "state" "ok" statt "failed" ist -- der
+# Empfaenger kann einen Vorfall damit als erledigt verbuchen. Das passiert
+# NUR, wenn der Host es ausdruecklich einschaltet: ein bestehender Hook
+# unterscheidet die Faelle nicht (er sieht in beiden nur "<cmd> <unit>",
+# siehe Punkt 1 oben: stdin liest er ja nicht) und wuerde fuer eine wieder
+# gesunde Unit einen Triage-Job starten -- genau verkehrt herum. Die
+# ok-Aufrufe landen ausserdem nur im Journal, nie in ntfy: eine erholte Unit
+# ist keine Alarmmeldung, und eine zusaetzliche "alles wieder gut"-Push-
+# Nachricht hat niemand bestellt. Zustellgarantie ist "mindestens einmal":
+# schlaegt der ntfy-Push im selben Lauf fehl, bleibt der State unveraendert
+# (s.o.) und der naechste Lauf ruft den Hook fuer dieselbe erholte Unit
+# erneut auf -- der Empfaenger muss ok-Meldungen also idempotent behandeln.
 set -uo pipefail
 
 NTFY_URL="${NTFY_URL:?NTFY_URL muss gesetzt sein}"
@@ -63,12 +99,38 @@ STATE_DIR="${STATE_DIR:-/var/lib/failed-units-watcher}"
 REMIND_AFTER_SECONDS="${REMIND_AFTER_SECONDS:-86400}"
 HOST_LABEL="${HOST_LABEL:-$(uname -n)}"
 ALERT_HOOK_CMD="${ALERT_HOOK_CMD:-}"
+ALERT_HOOK_TIMEOUT_SECONDS="${ALERT_HOOK_TIMEOUT_SECONDS:-20}"
+ALERT_HOOK_RECOVERY="${ALERT_HOOK_RECOVERY:-0}"
+DIAG_TIMEOUT_SECONDS="${DIAG_TIMEOUT_SECONDS:-15}"
+# Diagnosepaket-Bibliothek (siehe Kopfkommentar "HOOK-VERTRAG"). Default:
+# neben diesem Skript. Im Nix-Paket liegt das Skript als einzelne Datei im
+# Store, dort setzt der Wrapper DIAGNOSE_LIB explizit (siehe
+# nix/failed-units-watcher-package.nix).
+DIAGNOSE_LIB="${DIAGNOSE_LIB:-$(dirname "${BASH_SOURCE[0]}")/lib/diagnose.sh}"
+
+# diagnose.sh laeuft als EIGENER Prozess (eigenes Zeitlimit, ein Fehler dort
+# kann diesen Lauf nicht mitreissen) und liest seine Konfiguration aus der
+# Umgebung. Per systemd "Environment=" gesetzte Werte sind ohnehin
+# exportiert; HOST_LABEL kann hier aber auch aus dem "uname -n"-Default
+# stammen und muss deshalb aktiv exportiert werden.
+export HOST_LABEL
 
 log() { echo "failed-units-watcher: $*" >&2; }
 
 state_file="$STATE_DIR/last-known-failed.txt"
 pending_file="$STATE_DIR/pending-failed.txt"
 now="$(date +%s)"
+
+# Scratch-Verzeichnis fuer die Diagnosepakete -- bewusst unter STATE_DIR
+# (plattenbasiert) statt /tmp: auf media ist /tmp ein RAM-tmpfs, dessen
+# Volllaufen am 05.12.2026 alle Docker-Healthchecks kippen liess (siehe
+# CLAUDE.md "Nie nach /tmp schreiben").
+hook_tmp_dir=""
+cleanup_hook_tmp() {
+  if [ -n "$hook_tmp_dir" ]; then rm -rf "$hook_tmp_dir"; fi
+  return 0
+}
+trap cleanup_hook_tmp EXIT
 
 declare -A prev_invocation
 declare -A prev_notified
@@ -137,6 +199,123 @@ write_state() {
   done
 }
 
+# --- Alert-Hook -------------------------------------------------------------
+# Wahrheitswert-Option, grosszuegig geparst (1/true/yes/on).
+is_enabled() {
+  case "${1:-}" in
+    1 | true | TRUE | yes | YES | on | ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Fuehrt einen Befehl mit Zeitlimit aus. Fehlt "timeout" auf PATH, laeuft er
+# ohne Limit statt gar nicht -- ein fehlendes coreutils-Binary darf den
+# Watcher nicht lahmlegen (vgl. den "kein bash im PATH"-Fall in
+# inventory/host-inventory.sh).
+run_limited() {
+  local secs="$1"
+  shift
+  if [ "$secs" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Scratch-Verzeichnis EINMAL in der Haupt-Shell anlegen, nie erst in einer
+# Kommandosubstitution: call_alert_hook laeuft in "$(...)", eine dort gesetzte
+# globale Variable waere nach dem Subshell-Ende wieder weg -- der EXIT-Trap
+# saehe nichts zum Aufraeumen und die .diag-Verzeichnisse blieben liegen.
+ensure_hook_tmp_dir() {
+  if [ -z "$hook_tmp_dir" ]; then
+    hook_tmp_dir="$(mktemp -d "$STATE_DIR/.diag-XXXXXX" 2>/dev/null)" || hook_tmp_dir=""
+  fi
+  return 0
+}
+
+# Baut das Diagnosepaket fuer <unit> und setzt diag_pkg_file auf dessen Pfad.
+# Bei jedem Problem: Rueckgabewert 1 + Grund in diag_reason (der Aufrufer
+# macht daraus eine Notizzeile). Bewusst ueber globale Variablen statt per
+# stdout -- eine Kommandosubstitution waere wieder eine Subshell, aus der
+# diag_reason nicht zurueckkaeme.
+diag_reason=""
+diag_pkg_file=""
+build_diag_package() { # <unit> <state>
+  local unit="$1" state="$2" file safe_unit rc=0
+  diag_reason=""
+  diag_pkg_file=""
+  if [ ! -r "$DIAGNOSE_LIB" ]; then
+    diag_reason="diagnose.sh nicht lesbar ($DIAGNOSE_LIB)"
+    return 1
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    diag_reason="jq fehlt auf PATH"
+    return 1
+  fi
+  if [ -z "$hook_tmp_dir" ]; then
+    diag_reason="kein Scratch-Verzeichnis unter STATE_DIR anlegbar"
+    return 1
+  fi
+  safe_unit="$(printf '%s' "$unit" | tr -c 'A-Za-z0-9._-' '_')"
+  file="$hook_tmp_dir/$state-$safe_unit.json"
+  run_limited "$DIAG_TIMEOUT_SECONDS" bash "$DIAGNOSE_LIB" "$unit" "$state" \
+    >"$file" 2>"$file.err" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    diag_reason="Diagnose-Zeitlimit (${DIAG_TIMEOUT_SECONDS}s) ueberschritten"
+    return 1
+  fi
+  if [ "$rc" -ne 0 ] || [ ! -s "$file" ]; then
+    diag_reason="diagnose.sh fehlgeschlagen (Exit $rc): $(tail -n1 "$file.err" 2>/dev/null)"
+    return 1
+  fi
+  diag_pkg_file="$file"
+  return 0
+}
+
+# Ruft den Hook fuer EINE Unit auf und gibt die Notizzeile aus -- siehe
+# Kopfkommentar "HOOK-VERTRAG". Der Rueckgabewert ist immer 0: ein Problem
+# mit dem Hook ist eine Notiz, kein Abbruchgrund.
+call_alert_hook() { # <unit> <state>
+  local unit="$1" state="$2" pkg="" note="" reason="" rc=0
+  if build_diag_package "$unit" "$state"; then
+    pkg="$diag_pkg_file"
+  else
+    reason="$diag_reason"
+    # Kein Paket -> trotzdem aufrufen, aber mit leerem stdin: der bisherige
+    # Vertrag ("<cmd> <unit>") gilt weiter, der Hook entscheidet selbst, was
+    # er ohne Paket tut (z.B. wie bisher blind einen Job starten).
+    pkg="/dev/null"
+  fi
+  note="$(run_limited "$ALERT_HOOK_TIMEOUT_SECONDS" "$ALERT_HOOK_CMD" "$unit" <"$pkg" 2>&1)" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    note="Hook-Zeitlimit (${ALERT_HOOK_TIMEOUT_SECONDS}s) ueberschritten, abgebrochen${note:+ -- bisherige Ausgabe: $note}"
+  elif [ "$rc" -ne 0 ]; then
+    note="Hook fehlgeschlagen (Exit $rc): ${note:-unbekannter Grund}"
+  fi
+  if [ -z "$note" ]; then
+    note="(keine Ausgabe)"
+  fi
+  if [ -n "$reason" ]; then
+    note="$note [ohne Diagnosepaket: $reason]"
+  fi
+  printf '%s' "$note"
+  return 0
+}
+
+# --- Erholte Units ----------------------------------------------------------
+# Zuvor GEMELDETE Units (also Zeilen aus last-known-failed.txt, nicht blosse
+# pending-Kandidaten), die jetzt nicht mehr failed sind. Bewusst VOR dem
+# Fruehausstieg "nichts zu melden" abgearbeitet -- der Normalfall einer
+# erholten Unit ist ja gerade, dass es sonst nichts zu melden gibt.
+if [ -n "$ALERT_HOOK_CMD" ] && is_enabled "$ALERT_HOOK_RECOVERY"; then
+  ensure_hook_tmp_dir
+  for unit in "${!prev_notified[@]}"; do
+    if [ -z "${cur_invocation[$unit]:-}" ]; then
+      log "erholt: $unit -> Hook (state=ok): $(call_alert_hook "$unit" ok)"
+    fi
+  done
+fi
+
 if [ "${#to_notify[@]}" -eq 0 ]; then
   # Nichts (neu) zu melden -- State trotzdem auffrischen, damit erholte
   # Units beim naechsten Ausfall wieder als "neu" gelten.
@@ -146,8 +325,9 @@ fi
 
 hook_notes=""
 if [ -n "$ALERT_HOOK_CMD" ]; then
+  ensure_hook_tmp_dir
   for unit in "${to_notify[@]}"; do
-    note="$("$ALERT_HOOK_CMD" "$unit" 2>&1)" || note="Hook fehlgeschlagen: ${note:-unbekannter Grund}"
+    note="$(call_alert_hook "$unit" failed)"
     hook_notes="$hook_notes
 $unit: $note"
   done

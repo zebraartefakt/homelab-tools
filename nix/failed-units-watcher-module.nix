@@ -111,6 +111,69 @@ in
         Fehlschlag/Exit!=0 verhindert die ntfy-Meldung selbst NIE. Ohne Hook
         (Default, z.B. auf llm) entfaellt der entsprechende Abschnitt in der
         Nachricht komplett.
+
+        Zusaetzlich bekommt der Hook das Diagnosepaket der Unit auf STDIN
+        (JSON, siehe README.md "Diagnosepaket"). stdin ist dabei eine DATEI,
+        keine Pipe -- ein Hook, der stdin gar nicht liest, kann dadurch
+        weder blockieren noch an SIGPIPE scheitern und braucht keine
+        Aenderung.
+      '';
+    };
+
+    alertHookTimeoutSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 20;
+      description = ''
+        ALERT_HOOK_TIMEOUT_SECONDS -- Zeitlimit je Hook-Aufruf. Die erste
+        ntfy-Meldung darf nie davon abhaengen, dass ein Hook zurueckkommt
+        (z.B. ein nicht erreichbarer Runner, der in einen TCP-Timeout
+        laeuft): nach Ablauf wird der Hook abgebrochen und sein Zeitlimit
+        als Notizzeile in die Nachricht geschrieben.
+      '';
+    };
+
+    alertHookRecovery = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        ALERT_HOOK_RECOVERY -- ruft den Alert-Hook auch fuer wieder erholte
+        Units auf (Diagnosepaket mit "state": "ok" auf stdin, siehe
+        README.md "Diagnosepaket"), damit der Empfaenger einen Vorfall als
+        erledigt verbuchen kann.
+
+        Default bewusst AUS: ein Hook, der stdin nicht liest, sieht in
+        beiden Faellen nur "<cmd> <unit>" und wuerde fuer eine wieder
+        gesunde Unit einen Triage-Job starten. Erst einschalten, wenn der
+        Hook des Hosts den "state" auswertet. Die ok-Aufrufe landen nur im
+        Journal, nie in einer ntfy-Nachricht, und koennen sich bei einem
+        fehlgeschlagenen ntfy-Push wiederholen ("mindestens einmal") --
+        der Empfaenger muss sie idempotent behandeln.
+      '';
+    };
+
+    diagnosticsTimeoutSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 15;
+      description = ''
+        DIAG_TIMEOUT_SECONDS -- Zeitlimit fuers Einsammeln des
+        Diagnosepakets (watchers/lib/diagnose.sh, laeuft als eigener
+        Prozess). Danach gilt das Paket als nicht ermittelbar: der Hook
+        wird mit leerem stdin aufgerufen und der Grund landet als
+        Notizzeile in der Nachricht.
+      '';
+    };
+
+    configRevCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "git -C /etc/nixos rev-parse --short HEAD";
+      description = ''
+        CONFIG_REV_CMD -- Shell-Befehl, dessen stdout als "config_rev" ins
+        Diagnosepaket geht (gleiche Konvention wie bei
+        services.host-inventory). Liefert er nichts, bleibt das Feld leer --
+        das ist kein Fehler. Hinweis: config_rev ist die Revision des ganzen
+        Repos und aendert sich auch bei reinen Doku-Commits; ob sich am
+        Dienst selbst etwas geaendert hat, beantwortet "unit_rev" im Paket.
       '';
     };
 
@@ -152,9 +215,15 @@ in
           STATE_DIR = cfg.stateDir;
           REMIND_AFTER_SECONDS = toString cfg.reminderAfterSeconds;
           HOST_LABEL = cfg.hostLabel;
+          ALERT_HOOK_TIMEOUT_SECONDS = toString cfg.alertHookTimeoutSeconds;
+          ALERT_HOOK_RECOVERY = if cfg.alertHookRecovery then "1" else "0";
+          DIAG_TIMEOUT_SECONDS = toString cfg.diagnosticsTimeoutSeconds;
         }
         // lib.optionalAttrs (cfg.alertHookCommand != null) {
           ALERT_HOOK_CMD = cfg.alertHookCommand;
+        }
+        // lib.optionalAttrs (cfg.configRevCommand != null) {
+          CONFIG_REV_CMD = cfg.configRevCommand;
         }
         // cfg.extraEnv;
       serviceConfig = {
