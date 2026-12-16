@@ -74,6 +74,13 @@
 #   3. JEDER FEHLER WIRD ZUR NOTIZZEILE, NIE ZUM ABBRUCH: fehlendes jq,
 #      nicht lesbares diagnose.sh, Exit!=0, Zeitlimit -- alles landet als
 #      Text in der ntfy-Nachricht, die Meldung selbst geht trotzdem raus.
+#   4. BEGRENZTE AUSGABE. Die Notiz je Hook wird auf
+#      ALERT_HOOK_NOTE_MAX_BYTES Bytes gekuerzt (Anfang behalten, Hinweis
+#      angehaengt). Ein gespraechiger oder Amok laufender Hook (ein "set -x"
+#      im Hook reicht) soll die Nachricht nicht so aufblaehen, dass ntfy sie
+#      ablehnt und damit genau die Meldung verloren geht, um die es hier
+#      geht. Das Zeitlimit allein genuegt dafuer nicht -- in 20 Sekunden
+#      passen Megabytes Text.
 #
 # ERHOLTE UNITS (ALERT_HOOK_RECOVERY, Default AUS): war eine Unit gemeldet
 # und ist sie im naechsten Lauf nicht mehr failed, kann der Hook mit einem
@@ -100,6 +107,9 @@ REMIND_AFTER_SECONDS="${REMIND_AFTER_SECONDS:-86400}"
 HOST_LABEL="${HOST_LABEL:-$(uname -n)}"
 ALERT_HOOK_CMD="${ALERT_HOOK_CMD:-}"
 ALERT_HOOK_TIMEOUT_SECONDS="${ALERT_HOOK_TIMEOUT_SECONDS:-20}"
+# Obergrenze fuer die Notizzeile EINES Hooks in der Nachricht, siehe
+# Kopfkommentar "HOOK-VERTRAG" Punkt 4.
+ALERT_HOOK_NOTE_MAX_BYTES="${ALERT_HOOK_NOTE_MAX_BYTES:-2000}"
 ALERT_HOOK_RECOVERY="${ALERT_HOOK_RECOVERY:-0}"
 DIAG_TIMEOUT_SECONDS="${DIAG_TIMEOUT_SECONDS:-15}"
 # Diagnosepaket-Bibliothek (siehe Kopfkommentar "HOOK-VERTRAG"). Default:
@@ -222,6 +232,22 @@ run_limited() {
   fi
 }
 
+# Begrenzt die Notiz EINES Hooks auf ALERT_HOOK_NOTE_MAX_BYTES Bytes, siehe
+# Kopfkommentar "HOOK-VERTRAG" Punkt 4. Behalten wird der ANFANG: dort steht
+# bei einem gespraechigen Hook die eigentliche Antwort ("Job gestartet: ..."),
+# das Rauschen kommt hinterher.
+limit_note() { # <text>
+  local text="$1" len
+  len="$(printf '%s' "$text" | wc -c | tr -d ' ')"
+  if [ "$ALERT_HOOK_NOTE_MAX_BYTES" -le 0 ] || [ "$len" -le "$ALERT_HOOK_NOTE_MAX_BYTES" ]; then
+    printf '%s' "$text"
+    return 0
+  fi
+  printf '%s [Hook-Ausgabe gekuerzt: %s von %s Bytes]' \
+    "$(printf '%s' "$text" | head -c "$ALERT_HOOK_NOTE_MAX_BYTES")" \
+    "$ALERT_HOOK_NOTE_MAX_BYTES" "$len"
+}
+
 # Scratch-Verzeichnis EINMAL in der Haupt-Shell anlegen, nie erst in einer
 # Kommandosubstitution: call_alert_hook laeuft in "$(...)", eine dort gesetzte
 # globale Variable waere nach dem Subshell-Ende wieder weg -- der EXIT-Trap
@@ -265,7 +291,9 @@ build_diag_package() { # <unit> <state>
     return 1
   fi
   if [ "$rc" -ne 0 ] || [ ! -s "$file" ]; then
-    diag_reason="diagnose.sh fehlgeschlagen (Exit $rc): $(tail -n1 "$file.err" 2>/dev/null)"
+    # Auch der Grund selbst ist begrenzt: eine einzelne riesige Fehlerzeile
+    # aus diagnose.sh darf die ntfy-Nachricht nicht sprengen.
+    diag_reason="diagnose.sh fehlgeschlagen (Exit $rc): $(tail -n1 "$file.err" 2>/dev/null | head -c 200)"
     return 1
   fi
   diag_pkg_file="$file"
@@ -287,6 +315,10 @@ call_alert_hook() { # <unit> <state>
     pkg="/dev/null"
   fi
   note="$(run_limited "$ALERT_HOOK_TIMEOUT_SECONDS" "$ALERT_HOOK_CMD" "$unit" <"$pkg" 2>&1)" || rc=$?
+  # Zuerst die rohe Hook-Ausgabe begrenzen, DANN die eigenen Anmerkungen
+  # (Zeitlimit/Exit/fehlendes Paket) anhaengen -- die sind kurz und muessen
+  # erhalten bleiben, sonst steht der Grund nicht mehr in der Nachricht.
+  note="$(limit_note "$note")"
   if [ "$rc" -eq 124 ]; then
     note="Hook-Zeitlimit (${ALERT_HOOK_TIMEOUT_SECONDS}s) ueberschritten, abgebrochen${note:+ -- bisherige Ausgabe: $note}"
   elif [ "$rc" -ne 0 ]; then

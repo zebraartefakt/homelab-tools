@@ -351,7 +351,7 @@ vollständige Sperre. **Geschwärzt wird vor dem Kürzen**: andersherum könnte
 der Schnitt mitten in einen Wert fallen und dessen Namensmuster abtrennen,
 der Rest des Wertes stünde dann im Klartext im Paket.
 
-**Drei Eigenschaften, die bestehende Hooks schützen:**
+**Vier Eigenschaften, die bestehende Hooks schützen:**
 
 1. **stdin ist eine Datei, keine Pipe.** Das Paket wird vorher unter
    `stateDir` abgelegt und per `< datei` eingehängt. Ein Hook, der stdin gar
@@ -364,6 +364,13 @@ der Rest des Wertes stünde dann im Klartext im Paket.
    `diagnose.sh`, Exit≠0, Zeitlimit -- alles landet als Text in der
    ntfy-Nachricht, die Meldung selbst geht trotzdem raus. Ohne Paket wird der
    Hook weiterhin aufgerufen, dann mit leerem stdin.
+4. **Begrenzte Ausgabe:** die Notiz *eines* Hooks wird auf
+   `alertHookNoteMaxBytes` (Default 2000) gekürzt -- Anfang behalten (dort
+   steht die eigentliche Antwort), Hinweis angehängt. Ein gesprächiger oder
+   Amok laufender Hook (ein `set -x` im Hook reicht) soll die Nachricht nicht
+   so aufblähen, dass ntfy sie ablehnt und damit genau die Meldung verloren
+   geht, um die es geht; das Zeitlimit allein genügt dafür nicht, in 20
+   Sekunden passen Megabytes Text. `0` schaltet das Kürzen ab.
 
 **Erholte Units (`alertHookRecovery`, Default aus):** war eine Unit gemeldet
 und ist sie im nächsten Lauf nicht mehr failed, kann der Hook ein Paket mit
@@ -431,8 +438,9 @@ Optionen: `enable`, `package`, `schedule` (OnCalendar-Liste, Default alle 5
 Minuten), `stateDir`, `reminderAfterSeconds` (Default 24h), `hostLabel`
 (Default `config.networking.hostName`), `ntfy.{url,user,topic,passwordFile}`,
 `alertHookCommand` (optional), `alertHookTimeoutSeconds` (Default 20),
-`alertHookRecovery` (Default `false`), `diagnosticsTimeoutSeconds` (Default
-15), `configRevCommand` (optional), `networkDependencies`, `extraEnv`.
+`alertHookNoteMaxBytes` (Default 2000), `alertHookRecovery` (Default
+`false`), `diagnosticsTimeoutSeconds` (Default 15), `configRevCommand`
+(optional), `networkDependencies`, `extraEnv`.
 
 ### Tests
 
@@ -444,7 +452,8 @@ Fixture-Dateien lesen:
 
 - Watcher: Zwei-Läufe-Bestätigung, Reminder, ntfy-Fehlschlag, Alert-Hook
   Erfolg/Fehlschlag, Paket auf stdin (als Datei, nicht als Pipe), Hook ohne
-  stdin-Leser, hängender Hook (Zeitlimit), fehlendes `diagnose.sh`, erholte
+  stdin-Leser, hängender Hook (Zeitlimit), gesprächiger Hook (Byte-Grenze),
+  fehlendes `diagnose.sh`, erholte
   Units mit/ohne `alertHookRecovery`, mehrere Units gleichzeitig, Aufräumen
   des Scratch-Verzeichnisses -- und derselbe Pfad noch einmal unter `set -e`
   (so läuft das Skript im Nix-Paket, siehe `writeShellApplication`).
@@ -525,12 +534,14 @@ nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
   ist eine Datei (keine Pipe → kein Blockieren, kein `SIGPIPE`), `$1` ist
   unverändert die Unit, und jeder Fehler des neuen Teils (fehlendes `jq`,
   fehlendes `diagnose.sh`, Hook-Zeitlimit) wird zur Notizzeile in der
-  ntfy-Nachricht statt zum Abbruch. Zwei bewusst *per Default ausgeschaltete*
+  ntfy-Nachricht statt zum Abbruch. Drei bewusst *per Default ausgeschaltete*
   bzw. begrenzende Neuerungen: `alertHookRecovery` (Hook-Aufruf mit
   `"state": "ok"` für wieder erholte Units -- aus, weil ein Hook, der stdin
-  nicht liest, sonst einen Job für eine gesunde Unit startete) und
+  nicht liest, sonst einen Job für eine gesunde Unit startete),
   `alertHookTimeoutSeconds` (Default 20 s; ein hängender Hook wird jetzt
-  abgebrochen, statt die ntfy-Meldung aufzuhalten).
+  abgebrochen, statt die ntfy-Meldung aufzuhalten) und
+  `alertHookNoteMaxBytes` (Default 2000; die Notiz eines gesprächigen Hooks
+  wird gekürzt, statt die Nachricht so aufzublähen, dass ntfy sie ablehnt).
 
   Abweichung vom Entwurf: Versionsnummern werden in `error_norm` **nicht**
   durch `<VER>` ersetzt -- sonst wären „7.1 -> 7.2" und „7.2 -> 7.3"
@@ -539,8 +550,8 @@ nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
   `config_rev` sich auch bei reinen Doku-Commits ändert und deshalb nicht
   beantwortet, ob am Dienst selbst etwas geändert wurde.
 
-  Neue Modul-Optionen: `alertHookTimeoutSeconds`, `alertHookRecovery`,
-  `diagnosticsTimeoutSeconds`, `configRevCommand`. Neue Laufzeit-Abhängigkeit
+  Neue Modul-Optionen: `alertHookTimeoutSeconds`, `alertHookNoteMaxBytes`,
+  `alertHookRecovery`, `diagnosticsTimeoutSeconds`, `configRevCommand`. Neue Laufzeit-Abhängigkeit
   des Pakets: `jq` (plus `sed`/`grep`/`bash` in `runtimeInputs`). Noch NICHT
   geändert: `vps-nixos`, `mediaserver-stacks` -- das Auswerten des Pakets
   (Fingerabdruck, Vorfallszustand, Katalog) ist Sache des Runners und folgt in

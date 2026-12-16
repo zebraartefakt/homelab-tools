@@ -132,6 +132,20 @@ in
       '';
     };
 
+    alertHookNoteMaxBytes = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 2000;
+      description = ''
+        ALERT_HOOK_NOTE_MAX_BYTES -- Obergrenze fuer die Notizzeile EINES
+        Hooks in der ntfy-Nachricht. Daruber hinaus wird die Hook-Ausgabe
+        gekuerzt (Anfang behalten, Hinweis angehaengt): ein gespraechiger
+        oder Amok laufender Hook soll die Nachricht nicht so aufblaehen,
+        dass ntfy sie ablehnt und damit genau die Meldung verloren geht, um
+        die es geht. Das Zeitlimit allein genuegt dafuer nicht -- in 20
+        Sekunden passen Megabytes Text. 0 schaltet das Kuerzen ab.
+      '';
+    };
+
     alertHookRecovery = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -216,6 +230,7 @@ in
           REMIND_AFTER_SECONDS = toString cfg.reminderAfterSeconds;
           HOST_LABEL = cfg.hostLabel;
           ALERT_HOOK_TIMEOUT_SECONDS = toString cfg.alertHookTimeoutSeconds;
+          ALERT_HOOK_NOTE_MAX_BYTES = toString cfg.alertHookNoteMaxBytes;
           ALERT_HOOK_RECOVERY = if cfg.alertHookRecovery then "1" else "0";
           DIAG_TIMEOUT_SECONDS = toString cfg.diagnosticsTimeoutSeconds;
         }

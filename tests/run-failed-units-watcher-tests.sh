@@ -555,6 +555,37 @@ EOF
 }
 run_test "haengender Hook wird nach ALERT_HOOK_TIMEOUT_SECONDS abgebrochen, ntfy-Meldung geht trotzdem raus" test_hanging_hook_is_cut_off
 
+test_chatty_hook_output_is_capped() {
+  new_work_dir
+  setup_confirmable_unit foo.service INV1
+  # Hook, der die Nachricht aufblaehen wuerde: viel Text in kurzer Zeit --
+  # das Zeitlimit greift hier gerade NICHT (der Hook ist sofort fertig),
+  # nur die Byte-Grenze kann das noch abfangen.
+  cat > "$WORK/bin/chatty-hook" <<'HOOKEOF'
+#!/usr/bin/env bash
+echo "Job gestartet: 1234"
+head -c 50000 /dev/zero | tr '\0' 'y'
+echo
+HOOKEOF
+  chmod +x "$WORK/bin/chatty-hook"
+
+  run_watcher ALERT_HOOK_CMD="$WORK/bin/chatty-hook" ALERT_HOOK_NOTE_MAX_BYTES=500
+  local body count rc_local size
+  body="$(cat "$WORK/curl.body" 2>/dev/null)"
+  count="$(curl_call_count)"
+  rc_local="$RC"
+  size="$(wc -c < "$WORK/curl.body" 2>/dev/null | tr -d ' ')"
+  cleanup_work_dir
+
+  [ "$rc_local" -eq 0 ] || { not_ok "gespraechiger Hook darf den Lauf nicht scheitern lassen, bekommen RC=$rc_local"; return; }
+  [ "$count" -eq 1 ] || { not_ok "ntfy sollte genau 1x aufgerufen werden, bekommen $count"; return; }
+  [ "$size" -lt 5000 ] || { not_ok "Nachricht sollte durch die Byte-Grenze klein bleiben, bekommen $size Bytes"; return; }
+  case "$body" in *"Job gestartet: 1234"*) ;; *) not_ok "der ANFANG der Hook-Ausgabe (die eigentliche Antwort) muss erhalten bleiben: $body"; return ;; esac
+  case "$body" in *"gekuerzt"*) ;; *) not_ok "Nachricht sollte das Kuerzen der Hook-Ausgabe vermerken: $body"; return ;; esac
+  ok
+}
+run_test "gespraechiger Hook wird auf ALERT_HOOK_NOTE_MAX_BYTES gekuerzt (Anfang bleibt, Hinweis angehaengt)" test_chatty_hook_output_is_capped
+
 test_missing_diagnose_lib_is_only_a_note() {
   new_work_dir
   setup_confirmable_unit foo.service INV1
@@ -810,7 +841,7 @@ run_test "nix/failed-units-watcher-package.nix verdrahtet diagnose.sh (DIAGNOSE_
 test_module_exposes_new_env() {
   local mod="$REPO_DIR/nix/failed-units-watcher-module.nix"
   local v
-  for v in ALERT_HOOK_TIMEOUT_SECONDS ALERT_HOOK_RECOVERY DIAG_TIMEOUT_SECONDS CONFIG_REV_CMD; do
+  for v in ALERT_HOOK_TIMEOUT_SECONDS ALERT_HOOK_NOTE_MAX_BYTES ALERT_HOOK_RECOVERY DIAG_TIMEOUT_SECONDS CONFIG_REV_CMD; do
     grep -q "$v" "$mod" || { not_ok "$v wird vom Skript gelesen, aber vom Nix-Modul nicht gesetzt"; return; }
   done
   ok
