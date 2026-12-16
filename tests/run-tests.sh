@@ -528,12 +528,12 @@ test_restricted_runtimeinputs_path() {
 run_test "main(): laeuft mit auf runtimeInputs-Binaries beschraenktem PATH (kein externes 'hostname' verfuegbar) -- HOST_NAME-Fallback nutzt 'uname -n', CONFIG_REV_CMD liefert config_rev" test_restricted_runtimeinputs_path
 
 # =============================================================================
-echo "== Integration: main() CONTAINERS=auto|docker|none (Host ganz ohne Container-Runtime, G12-Bug) =="
-# Regressionstest fuer den G12-Bug: ein Host ganz ohne Container-Runtime
-# (kein docker-Binary ueberhaupt) wertete ein fehlendes docker bisher
-# immer als Fehler (ok=false) -- der Normalzustand dort, keine Teilausfall-
-# Flagge. Wie test_restricted_runtimeinputs_path oben wird PATH bewusst NUR
-# aus expliziten Symlinks aufgebaut, OHNE Fallback auf das geerbte PATH --
+echo "== Integration: main() CONTAINERS=auto|docker|none (Host ganz ohne Container-Runtime) =="
+# Regressionstest: ein Host ganz ohne Container-Runtime (z.B. ein reiner
+# Rechen-Host, kein docker-Binary ueberhaupt) wertete ein fehlendes docker
+# bisher immer als Fehler (ok=false) -- der Normalzustand dort, keine
+# Teilausfall-Flagge. Wie test_restricted_runtimeinputs_path oben wird PATH
+# bewusst NUR aus expliziten Symlinks aufgebaut, OHNE Fallback auf das geerbte PATH --
 # sonst wuerde das echte, auf den Docker-Socket des Testhosts durchgereichte
 # "docker" gefunden (siehe Kommentar oben "docker"-Stub) und "kein
 # docker-Binary" waere gar nicht testbar.

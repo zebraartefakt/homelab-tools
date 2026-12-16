@@ -277,11 +277,12 @@ main() {
 
   # --- 2. Laufende Container --------------------------------------------------
   # CONTAINERS steuert, wie hart ein fehlendes bzw. nicht erreichbares docker
-  # gewertet wird -- auf Hosts ganz ohne Container-Runtime (z.B. G12) ist
-  # "kein docker-Binary" der Normalzustand, kein Teilausfall. CONTAINERS=docker
-  # erzwingt weiterhin das bisherige Verhalten (fehlendes docker = Fehler) fuer
-  # Hosts, auf denen docker vorausgesetzt wird (z.B. media) -- dort darf ein
-  # ploetzlich verschwundenes docker nicht unbemerkt bleiben. Ein per CONTAINERS
+  # gewertet wird -- auf einem Host ganz ohne Container-Runtime (z.B. ein
+  # reiner Rechen-Host) ist "kein docker-Binary" der Normalzustand, kein
+  # Teilausfall. CONTAINERS=docker erzwingt weiterhin das bisherige Verhalten
+  # (fehlendes docker = Fehler) fuer Hosts, auf denen docker vorausgesetzt wird
+  # (z.B. media) -- dort darf ein ploetzlich verschwundenes docker nicht
+  # unbemerkt bleiben. Ein per CONTAINERS
   # erreichbarer, aber fehlschlagender Daemon ("docker info") bleibt in jedem
   # Modus (ausser "none") ein Fehler -- nur das Fehlen des Binaries wird unter
   # "auto" zur Warnung herabgestuft. CONTAINERS_COLLECTED landet additiv als

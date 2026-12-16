@@ -166,7 +166,7 @@ Netzanbindung.
 | `OUTPUT_DIR` | `/var/lib/host-inventory` | Ziel für `latest`/`previous` |
 | `GRYPE_CACHE_DIR` | `/var/cache/grype` | Persistenter grype-DB-Cache -- **nie `/tmp`** |
 | `TOOL_MODE` | `native` | `native` (syft/grype im `PATH`, NixOS) oder `docker` (gepinnte Images, Flatcar) |
-| `CONTAINERS` | `auto` | `auto` (fehlendes docker-Binary = Warnung, ein erreichbares, aber kaputtes docker bleibt Fehler), `docker` (fehlendes/kaputtes docker ist immer ein Fehler, fuer Hosts wie media, die docker voraussetzen), `none` (Container-/Image-Inventar ganz uebersprungen, ohne Warnung) |
+| `CONTAINERS` | `auto` | `auto` (fehlendes docker-Binary = Warnung, ein erreichbares, aber kaputtes docker bleibt Fehler), `docker` (fehlendes/kaputtes docker ist immer ein Fehler -- **empfohlen für jeden Host, der dauerhaft Docker betreibt**, z.B. media, damit ein ploetzlich verschwundenes/kaputtes docker nicht unter `auto` nur als Warnung durchrutscht), `none` (Container-/Image-Inventar ganz uebersprungen, ohne Warnung) |
 | `SYFT_IMAGE` / `GRYPE_IMAGE` | `anchore/syft:v1.57.2` / `anchore/grype:v0.122.1` | Nur bei `TOOL_MODE=docker` relevant |
 | `CONFIG_REV_CMD` | _(leer)_ | Befehl, dessen Ausgabe als `config_rev` übernommen wird (z.B. `git -C /opt/docker rev-parse HEAD`) |
 | `HOST_NAME` | `$(uname -n)` | Übersteuert `host.json`.`host` |
@@ -362,18 +362,18 @@ laufenden Host) ist deshalb bewusst eine eigene, spätere Etappe.
 
 ## Changelog
 
-Versionierung per Git-Tag (`v0.1.0` ... `v0.1.3`, siehe `git tag`), keine
+Versionierung per Git-Tag (`v0.1.0` ... `v0.3.0`, siehe `git tag`), keine
 separate Versionsdatei -- die Tag-Message selbst ist der Changelog-Eintrag
 (siehe z.B. `git show v0.1.2`). Diese Sektion sammelt den Eintrag für den
 nächsten Tag, den Martin nach Review/Merge setzt (siehe CLAUDE.md).
 
-### Unreleased
+### v0.3.0
 
 - **host-inventory: `CONTAINERS=auto|docker|none`** -- behebt den Bug, dass
-  ein Host ganz ohne Container-Runtime (z.B. G12) ein fehlendes docker
-  dauerhaft als Fehler (`ok=false`) wertete, obwohl das dort der
-  Normalzustand ist. Neuer Default `auto`: fehlendes docker-Binary wird zur
-  Warnung statt Fehler, ein erreichbares, aber kaputtes docker (`docker info`
+  ein Host ganz ohne Container-Runtime (z.B. ein reiner Rechen-Host) ein
+  fehlendes docker dauerhaft als Fehler (`ok=false`) wertete, obwohl das
+  dort der Normalzustand ist. Neuer Default `auto`: fehlendes docker-Binary
+  wird zur Warnung statt Fehler, ein erreichbares, aber kaputtes docker (`docker info`
   schlägt fehl) bleibt weiterhin ein Fehler. `docker` erzwingt das bisherige
   Verhalten (fehlendes/kaputtes docker = Fehler, fuer Hosts wie media, die
   docker voraussetzen) -- die mitgelieferte Flatcar-Vorlage
